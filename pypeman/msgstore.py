@@ -718,7 +718,7 @@ class MessageStore(ABC):
 
             scan_ahead = scan_head + grab
             chunk = (
-                [await self.get(span[0])]
+                [await self.get(span[scan_head])]
                 if 1 == grab  # as per `get_many`'s contract
                 else await self.get_many(span[scan_head:scan_ahead])
             )

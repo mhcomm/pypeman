@@ -487,6 +487,33 @@ async def test_search_count_and_start_id():
     await tester(3, "$#!@", "+", ValueError)  # |[         ]
 
 
+async def test_search_count_with_filter():
+    "Tests `count` when a filter drops entries: the scan goes on until `count` entries match."
+    store = msgstore.MemoryMessageStoreFactory().get_store("a")
+    await store.start()
+
+    # increasing timestamps (because we'll be ordering by timestamp); only the "o" ones match
+    msgs = [Message(payload=char) for char in "-oo-oo-oo"]
+    last_dt = msgs[0].timestamp
+    for msg in msgs[1:]:
+        last_dt += timedelta(1)
+        msg.timestamp = last_dt
+    ids = [await store.store(msg) for msg in msgs]
+
+    async def found_ids(**search_kwargs: Any):
+        found = await store.search(text="o", **search_kwargs)
+        assert isinstance(found, list)  # (mostly for type hints)
+        return [entry["id"] for entry in found]
+
+    # the first entry of the span does not match
+    assert await found_ids(count=1) == [ids[1]]
+    # one entry is still missing after the first read
+    assert await found_ids(count=3) == [ids[1], ids[2], ids[4]]
+    assert await found_ids(count=3, start_id=ids[2]) == [ids[4], ids[5], ids[7]]
+    # same, reversed: the first entry of the span matches and must not come back twice
+    assert await found_ids(count=3, order_by="-timestamp") == [ids[8], ids[7], ids[5]]
+
+
 async def test_search_filter_order_group():
     "Test all of filtering/ordering/grouping"
     store = msgstore.MemoryMessageStoreFactory().get_store("a")

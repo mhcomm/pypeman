@@ -1,4 +1,9 @@
 # [Changelog](https://github.com/mhcomm/pypeman/releases)
+## [0.6.8](https://github.com/mhcomm/pypeman/compare/0.6.7...0.6.8)
+* `MessageStore.search` with a filter (`text`, `rtext` or `meta`) no longer re-reads the
+  first entry of the span when a single entry is still needed: a `count=1` search found
+  nothing unless the earliest entry matched, and a page could come back one entry short
+  or with its first entry twice.
 ## [0.6.7](https://github.com/mhcomm/pypeman/compare/0.6.6...0.6.7)
 * Add python 3.11, 3.12, 3.13 and 3.14 compatibility
 * remove python 3.8 and 3.9 from supported versions

@@ -7,6 +7,7 @@ from contextlib import ExitStack
 from datetime import date
 from datetime import datetime
 from datetime import timedelta
+from datetime import timezone
 from pathlib import Path
 from re import error as ReError
 from tempfile import TemporaryDirectory
@@ -18,6 +19,7 @@ import pytest
 from dateutil.relativedelta import relativedelta
 
 from pypeman import msgstore
+from pypeman.exceptions import MessagePurged
 from pypeman.exceptions import PypemanConfigError
 from pypeman.message import Message
 from pypeman.msgstore import MessageStore
@@ -2065,6 +2067,10 @@ def test_file_store_journal_path_errors(tmp_path: Path, journal_path: str):
     msgstore.FileMessageStoreFactory(tmp_path / "store", journal_path=tmp_path / "store_journal")
 
 
+# the tests below are about the journal as `search` and `get` see it;
+# like the purge that fills it, they run on every store class
+
+
 async def _journaled_store(factory: MessageStoreFactory, journal_path: Path) -> MessageStore:
     """:return: A started store that, when purged (see `_PURGE_KEEP`),
     journals the meta `finess` as it is and `ins` as a mere presence.
@@ -2077,6 +2083,553 @@ async def _journaled_store(factory: MessageStoreFactory, journal_path: Path) -> 
     store = factory.get_store("a")
     await store.start()
     return store
+
+
+async def test_search_journal(factory: MessageStoreFactory, tmp_path: Path):
+    """With `journal`, a search also gives the purged messages the
+    journal has a line of: under the id each one had, with its timestamp,
+    its state, what the journal kept of its meta, and no payload.
+    """
+    store = await _journaled_store(factory, tmp_path)
+    # 26, 27 and 28 of February, 1 of March
+    ids = await _store_days(store, ["abc", "de", "fg", "h"])
+    await store.update_message_meta_infos(
+        ids[0],
+        {
+            "state": Message.PROCESSED,
+            "finess": ["0123"],
+            "ins": ["1234567890"],
+            "unnamed": ["not for the journal"],
+        },
+    )
+    await store.update_message_meta_infos(ids[3], {"state": Message.ERROR, "finess": ["0456"]})
+    await store.update_message_meta_infos(ids[5], {"state": Message.PROCESSED, "finess": ["0123"]})
+    timestamps = [entry["message"].timestamp for entry in await store.get_many(ids)]
+
+    await store.purge(now=_PURGE_NOW)
+
+    assert await store.total() == 3
+    # unasked, the journal gives nothing
+    assert await _search_ids(store) == ids[5:]
+    assert await _search_ids(store, journal=False) == ids[5:]
+
+    found = await store.search(journal=True)
+
+    assert isinstance(found, list)
+    assert [entry["id"] for entry in found] == ids
+    assert [entry["message"].timestamp for entry in found] == timestamps
+    assert [entry["message"].payload for entry in found] == [None] * 5 + ["f", "g", "h"]
+    assert [(entry["state"], entry["meta"]) for entry in found] == [
+        (Message.PROCESSED, {"state": Message.PROCESSED, "finess": ["0123"], "ins": ["1"]}),
+        (Message.PENDING, {"state": Message.PENDING, "ins": [""]}),
+        (Message.PENDING, {"state": Message.PENDING, "ins": [""]}),
+        (Message.ERROR, {"state": Message.ERROR, "finess": ["0456"], "ins": [""]}),
+        (Message.PENDING, {"state": Message.PENDING, "ins": [""]}),
+        # the ones the store still has: as it has them
+        (Message.PROCESSED, {"state": Message.PROCESSED, "finess": ["0123"]}),
+        (Message.PENDING, {"state": Message.PENDING}),
+        (Message.PENDING, {"state": Message.PENDING}),
+    ]
+    assert list(found[0]) == ["id", "meta", "message", "state"]
+
+    # a store left empty still has its journal
+    await store.purge(now=_PURGE_NOW + timedelta(days=30))
+
+    assert await store.total() == 0
+    assert await store.search() == []
+    assert await store.search(group_by="state") == {}
+    assert await _search_ids(store, journal=True) == ids
+    found = await store.search(journal=True, group_by="state")
+    assert isinstance(found, dict)
+    assert {group: [entry["id"] for entry in entries] for group, entries in found.items()} == {
+        Message.PROCESSED: [ids[0], ids[5]],
+        Message.PENDING: [ids[1], ids[2], ids[4], ids[6], ids[7]],
+        Message.ERROR: [ids[3]],
+    }
+
+
+async def test_search_journal_of_store_without_any(factory: MessageStoreFactory, tmp_path: Path):
+    "`journal` changes nothing for a store that has no journal: none configured, none written yet."
+    unjournaled = factory.get_store("unjournaled")
+    await unjournaled.start()
+    assert unjournaled.journal is None
+    assert await unjournaled.search(journal=True) == []
+    assert await unjournaled.search(journal=True, group_by="state") == {}
+    ids = await _store_days(unjournaled, ["ab", "c"])
+    assert await _search_ids(unjournaled, journal=True) == ids
+    assert await _search_ids(unjournaled, journal=True, start_id=ids[0], count=1) == ids[1:2]
+    await unjournaled.stop()
+
+    never_purged = await _journaled_store(factory, tmp_path)
+    assert never_purged.journal is not None
+    assert await never_purged.search(journal=True) == []
+    assert await never_purged.search(journal=True, group_by="state") == {}
+    ids = await _store_days(never_purged, ["ab", "c"])
+    assert await _search_ids(never_purged, journal=True) == ids
+    assert await _search_ids(never_purged, journal=True, order_by="-timestamp", count=2) == ids[:0:-1]
+    assert _tree(tmp_path) == []
+
+
+async def test_search_journal_pages(factory: MessageStoreFactory, tmp_path: Path):
+    """Paging with `count` and `start_id` goes from the journal into the
+    store and back: a page may end in either, `start_id` may be a purged
+    message as well as a stored one.
+    """
+    store = await _journaled_store(factory, tmp_path)
+    # 14 messages, none on the 4th day; the first 3 days (10 messages) are purged
+    ids = await _store_days(store, ["abc", "deX", "fghij", "", "k", "lmn"])
+    # (one more, gone before the purge: its id is neither stored nor journaled)
+    deleted = ids.pop(5)
+    await store.delete(deleted)
+    report = await store.purge(now=_PURGE_NOW + timedelta(days=1))
+    assert sum(report["purged"].values()) == 10
+    assert await _stored_ids(store) == ids[10:]
+
+    async def pages(count: int, order_by: str) -> list[list[str]]:
+        "the pages of a caller that goes on until one comes back short"
+        got: list[list[str]] = []
+        start_id = None
+        # (no more pages than messages: a search that does not move on fails the test, it does not hang it)
+        for _ in ids:
+            page = await _search_ids(store, journal=True, count=count, start_id=start_id, order_by=order_by)
+            got.append(page)
+            if len(page) < count:
+                break
+            start_id = page[-1]
+        return got
+
+    # a page goes on from the journal into the store (3, 4, 7), or ends with the last purged message (5)
+    assert await pages(3, "timestamp") == [ids[0:3], ids[3:6], ids[6:9], ids[9:12], ids[12:14]]
+    assert await pages(4, "timestamp") == [ids[0:4], ids[4:8], ids[8:12], ids[12:14]]
+    assert await pages(5, "timestamp") == [ids[0:5], ids[5:10], ids[10:14]]
+    assert await pages(7, "timestamp") == [ids[0:7], ids[7:14], []]
+
+    # `start_id` in the middle of a journaled day, the last purged message, the first stored one
+    assert await _search_ids(store, journal=True, start_id=ids[6], count=2) == ids[7:9]
+    assert await _search_ids(store, journal=True, start_id=ids[9], count=2) == ids[10:12]
+    assert await _search_ids(store, journal=True, start_id=ids[10]) == ids[11:]
+    assert await _search_ids(store, journal=True, start_id=ids[6], count=0) == []
+
+    # an id that names nothing throws, even when nothing is asked: one that never
+    # was, one that was deleted from a day that has since been purged or not
+    await store.delete(ids[12])
+    for gone in ("$#!@", deleted, ids[12]):
+        for count in (3, 0):
+            with pytest.raises(ValueError):
+                await store.search(journal=True, start_id=gone, count=count)
+    # and so does a purged one when the journal is not asked for
+    for count in (3, 0):
+        with pytest.raises(ValueError):
+            await store.search(start_id=ids[6], count=count)
+    ids.pop(12)
+
+    # same, reversed: from the store down into the journal
+    ids.reverse()
+    assert await pages(3, "-timestamp") == [ids[0:3], ids[3:6], ids[6:9], ids[9:12], ids[12:13]]
+    assert await pages(4, "-timestamp") == [ids[0:4], ids[4:8], ids[8:12], ids[12:13]]
+    assert await pages(5, "-timestamp") == [ids[0:5], ids[5:10], ids[10:13]]
+    assert await pages(7, "-timestamp") == [ids[0:7], ids[7:13]]
+    # (reversed, `ids[2]` is the first stored message, `ids[3]` the last purged one)
+    assert await _search_ids(store, journal=True, start_id=ids[2], count=2, order_by="-timestamp") == ids[3:5]
+    assert await _search_ids(store, journal=True, start_id=ids[3], count=2, order_by="-timestamp") == ids[4:6]
+    assert await _search_ids(store, journal=True, start_id=ids[6], order_by="-timestamp") == ids[7:]
+    assert await _search_ids(store, journal=True, start_id=ids[12], order_by="-timestamp") == []
+
+
+async def test_search_journal_day_still_in_store(
+    factory: MessageStoreFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A day may be in the journal and in the store at once: a purge that
+    died between writing the file of the day and deleting its messages,
+    a message stored late. Each id comes once, from the store when it is
+    there, and the day still comes in time order.
+    """
+    store = await _journaled_store(factory, tmp_path)
+    now = _PURGE_NOW + timedelta(days=1)
+
+    # the 27th and the 28th of February are purged; the 1st of March is not
+    id_27, *ids_28, id_stored = await _store_days(store, ["", "d", "fgh", "i"])
+    await store.purge(now=now)
+    assert await _stored_ids(store) == [id_stored]
+    # then the 28th gets 2 more messages, between the ones it had
+    late_ids: list[str] = []
+    for payload, timestamp in (("L", datetime(2001, 2, 28, 8, 30)), ("M", datetime(2001, 2, 28, 9, 30))):
+        msg = Message(payload=payload)
+        msg.timestamp = timestamp
+        late_ids.append(await store.store(msg))
+
+    # the purge of the 26th dies once the day has its file and lost its first message
+    ids_26 = await _store_days(store, ["abc"])
+    delete = store._delete
+    deleted: list[str] = []
+
+    async def crashing_delete(id: str):
+        if deleted:
+            raise RuntimeError("crash")
+        deleted.append(id)
+        await delete(id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_delete", crashing_delete)
+        with pytest.raises(RuntimeError):
+            await store.purge(now=now)
+
+    assert deleted == ids_26[:1]
+    # the 26th and the 28th are in both, the 27th (between days that are stored) only in the journal
+    assert [line["id"] for line in _journal_lines(tmp_path / "a/2001/02/26.jsonl.gz")] == ids_26
+    assert [line["id"] for line in _journal_lines(tmp_path / "a/2001/02/27.jsonl.gz")] == [id_27]
+    assert [line["id"] for line in _journal_lines(tmp_path / "a/2001/02/28.jsonl.gz")] == ids_28
+    assert await _stored_ids(store) == [*ids_26[1:], *late_ids, id_stored]
+    # a message that is in both is given as the store has it now
+    await store.change_message_state(ids_26[2], Message.ERROR)
+
+    ids = [*ids_26, id_27, ids_28[0], late_ids[0], ids_28[1], late_ids[1], ids_28[2], id_stored]
+    found = await store.search(journal=True)
+    assert isinstance(found, list)
+    assert [entry["id"] for entry in found] == ids
+    payloads = [entry["message"].payload for entry in found]
+    assert payloads == [None, "b", "c", None, None, "L", None, "M", None, "i"]
+    assert [ids.index(entry["id"]) for entry in found if entry["state"] != Message.PENDING] == [2]
+    assert found[2]["state"] == Message.ERROR
+    assert await _search_ids(store, journal=True, order_by="-timestamp") == ids[::-1]
+    # unasked: what the store has
+    assert await _search_ids(store) == [*ids_26[1:], *late_ids, id_stored]
+
+    # pages through these days, from a purged message and from a stored one
+    assert await _search_ids(store, journal=True, count=2, start_id=ids[0]) == ids[1:3]
+    assert await _search_ids(store, journal=True, count=3, start_id=ids[2]) == ids[3:6]
+    assert await _search_ids(store, journal=True, count=3, start_id=ids[5]) == ids[6:9]
+    assert await _search_ids(store, journal=True, count=3, start_id=ids[6]) == ids[7:10]
+    reverse = {"journal": True, "order_by": "-timestamp"}
+    assert await _search_ids(store, **reverse, count=3, start_id=ids[8]) == ids[7:4:-1]
+    assert await _search_ids(store, **reverse, count=5, start_id=ids[5]) == ids[4::-1]
+
+    # the purge that goes through leaves the same to find, all of it in the journal but the last day
+    report = await store.purge(now=now)
+    assert report["purged"] == {date(2001, 2, 26): 2, date(2001, 2, 28): 2}
+    assert await _stored_ids(store) == [id_stored]
+    found = await store.search(journal=True)
+    assert isinstance(found, list)
+    assert [entry["id"] for entry in found] == ids
+    assert [entry["message"].payload for entry in found] == [None] * 9 + ["i"]
+    assert found[2]["state"] == Message.ERROR
+
+
+async def test_search_journal_during_purge(
+    factory: MessageStoreFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A purge may move days from the store to the journal while a
+    search walks them (the `purge` command runs beside the server): the
+    journal of a day is looked at when the walk gets to that day, so
+    that its messages are found in the one or in the other.
+    """
+    store = await _journaled_store(factory, tmp_path)
+    # 26, 27 and 28 of February, 1 of March; a purge takes the first two days
+    ids = await _store_days(store, ["ab", "c", "d", "e"])
+    await store.update_message_meta_infos(ids[2], {"finess": ["0123"]})
+
+    # the purge comes when the search first looks into a day: it has its days by then
+    day_select = store._day_select
+    purged: list[int] = []
+
+    async def day_select_after_purge(day: date, start_dt: datetime | None, end_dt: datetime | None):
+        if not purged:
+            # (the purge itself comes through here)
+            purged.append(0)
+            report = await store.purge(now=_PURGE_NOW)
+            purged.append(sum(report["purged"].values()))
+        return await day_select(day, start_dt, end_dt)
+
+    monkeypatch.setattr(store, "_day_select", day_select_after_purge)
+
+    found = await store.search(journal=True, start_id=ids[0], count=3)
+
+    assert purged == [0, 3]
+    assert isinstance(found, list)
+    assert [entry["id"] for entry in found] == ids[1:4]
+    assert [entry["message"].payload for entry in found] == [None, None, "d"]
+    assert found[1]["meta"] == {"state": Message.PENDING, "finess": ["0123"], "ins": [""]}
+    assert await _stored_ids(store) == ids[3:]
+    # once the purge is over, the same
+    assert await _search_ids(store, journal=True, start_id=ids[0], count=3) == ids[1:4]
+
+
+async def test_search_journal_span(factory: MessageStoreFactory, tmp_path: Path):
+    "`start_dt` and `end_dt` cut a journaled day as they cut a stored one."
+    store = await _journaled_store(factory, tmp_path)
+    # each day: messages at 08:00, 09:00...; the 26th and the 27th are purged
+    ids = await _store_days(store, ["abc", "de", "fgh"])
+    await store.purge(now=_PURGE_NOW)
+    assert await _stored_ids(store) == ids[5:]
+    # from the 2nd message of the first day (bound included)
+    # to the last message of the last day (bound excluded)
+    span = {"start_dt": datetime(2001, 2, 26, 9), "end_dt": datetime(2001, 2, 28, 10)}
+
+    assert await _search_ids(store, journal=True, **span) == ids[1:7]
+    assert await _search_ids(store, journal=True, **span, order_by="-timestamp") == ids[6:0:-1]
+    assert await _search_ids(store, journal=True, **span, count=2) == ids[1:3]
+    assert await _search_ids(store, journal=True, **span, start_id=ids[2]) == ids[3:7]
+    assert await _search_ids(
+        store, journal=True, **span, start_id=ids[5], order_by="-timestamp"
+    ) == ids[4:0:-1]
+    # a single bound
+    assert await _search_ids(store, journal=True, start_dt=span["start_dt"]) == ids[1:]
+    assert await _search_ids(store, journal=True, end_dt=span["end_dt"], order_by="-timestamp") == ids[6::-1]
+    # the span ends (bound excluded) or begins inside a journaled day; both bounds in the same one
+    assert await _search_ids(store, journal=True, end_dt=datetime(2001, 2, 27, 9)) == ids[:4]
+    assert await _search_ids(store, journal=True, start_dt=datetime(2001, 2, 27, 9)) == ids[4:]
+    assert await _search_ids(
+        store, journal=True, start_dt=datetime(2001, 2, 26, 9), end_dt=datetime(2001, 2, 26, 10)
+    ) == [ids[1]]
+    # bounds at midnight
+    assert await _search_ids(
+        store, journal=True, start_dt=datetime(2001, 2, 27), end_dt=datetime(2001, 2, 28)
+    ) == ids[3:5]
+    # unasked, the same spans give what the store has of them
+    assert await _search_ids(store, **span) == ids[5:7]
+    assert await _search_ids(store, end_dt=datetime(2001, 2, 27, 9)) == []
+
+    # a `start_id` out of the span throws, and the error tells which
+    # id: left out of the first day, in a day the span has nothing of
+    with pytest.raises(ValueError) as refusal:
+        await store.search(journal=True, **span, start_id=ids[0])
+    assert ids[0] in str(refusal.value)
+    with pytest.raises(ValueError) as refusal:
+        await store.search(journal=True, start_dt=datetime(2001, 2, 27), start_id=ids[1])
+    assert ids[1] in str(refusal.value)
+    with pytest.raises(ValueError) as refusal:
+        await store.search(journal=True, end_dt=datetime(2001, 2, 27), start_id=ids[6])
+    assert ids[6] in str(refusal.value)
+
+
+async def test_search_journal_filter_order_group(factory: MessageStoreFactory, tmp_path: Path):
+    """A purged message is filtered, ordered and grouped as a stored one,
+    by its timestamp, its state and what the journal kept of its meta.
+    It has no payload: `text` and `rtext` find nothing in it.
+    """
+    store = await _journaled_store(factory, tmp_path)
+    # 26, 27 and 28 of February, 1 of March; the 26th and the 27th are purged
+    ids = await _store_days(store, ["ab", "cd", "ef", "g"])
+    for k, infos in (
+        (0, {"state": Message.PROCESSED, "finess": ["0123"], "ins": ["1234567890"]}),
+        (1, {"state": Message.ERROR, "finess": ["0456"]}),
+        (2, {"state": Message.PROCESSED, "finess": ["0123"]}),
+        (3, {"state": Message.REJECTED}),
+        (4, {"state": Message.ERROR, "finess": ["0123"], "ins": ["1"]}),
+        (5, {"state": Message.PROCESSED, "finess": ["0456"]}),
+    ):
+        await store.update_message_meta_infos(ids[k], infos)
+    await store.purge(now=_PURGE_NOW)
+    assert await _stored_ids(store) == ids[4:]
+
+    async def found(**search_kwargs: Any) -> list[int]:
+        "what a search finds with the journal, each message told by its place in `ids`"
+        return [ids.index(id) for id in await _search_ids(store, journal=True, **search_kwargs)]
+
+    # filters on the meta, from the journal into the store
+    assert await found(meta={"exact_finess": "0123"}) == [0, 2, 4]
+    assert await found(meta={"exact_state": Message.ERROR}) == [1, 4]
+    assert await found(meta={"exact_finess": "0123", "exact_state": Message.PROCESSED}) == [0, 2]
+    assert await found(meta={"exact_finess": "0123"}, count=2, start_id=ids[0]) == [2, 4]
+    assert await found(meta={"exact_finess": "0123"}, count=2, order_by="-timestamp") == [4, 2]
+    # (a presence is all the journal has of `ins`: the value itself finds nothing in it)
+    assert await found(meta={"exact_ins": "1"}) == [0, 4]
+    assert await found(meta={"exact_ins": "1234567890"}) == []
+
+    # orders: by the timestamp, by the state (alphabetically), by a meta (first the ones without)
+    assert await found(order_by="timestamp") == [0, 1, 2, 3, 4, 5, 6]
+    assert await found(order_by="-timestamp") == [6, 5, 4, 3, 2, 1, 0]
+    assert await found(order_by="state") == [1, 4, 6, 0, 2, 5, 3]
+    assert await found(order_by="meta_finess") == [3, 6, 0, 2, 4, 1, 5]
+    # (`count` picks in time order, before the sort)
+    assert await found(order_by="state", count=5) == [1, 4, 0, 2, 3]
+
+    by_state = await store.search(journal=True, group_by="state")
+    assert isinstance(by_state, dict)
+    assert {group: [entry["id"] for entry in entries] for group, entries in by_state.items()} == {
+        Message.PROCESSED: [ids[0], ids[2], ids[5]],
+        Message.ERROR: [ids[1], ids[4]],
+        Message.REJECTED: [ids[3]],
+        Message.PENDING: [ids[6]],
+    }
+    by_finess = await store.search(journal=True, group_by="meta_finess")
+    assert isinstance(by_finess, dict)
+    assert {group: [entry["id"] for entry in entries] for group, entries in by_finess.items()} == {
+        "0123": [ids[0], ids[2], ids[4]],
+        "0456": [ids[1], ids[5]],
+        "": [ids[3], ids[6]],
+    }
+
+    # payloads: the stored ones are "e", "f" and "g"; a message without one reads "None"
+    assert await found(text="e") == [4]
+    assert await found(text="None") == []
+    assert await found(rtext=".") == [4, 5, 6]
+    assert await found(rtext="^(None|g)$") == [6]
+    assert await found(text="e", count=1, order_by="-timestamp") == [4]
+    assert await found(text="e", meta={"exact_finess": "0123"}) == [4]
+    # (the search may still go on from a purged message)
+    assert await found(rtext=".", start_id=ids[1], count=2) == [4, 5]
+    assert await found(rtext=".", start_id=ids[5], order_by="-timestamp") == [4]
+
+
+async def test_search_journal_unasked_is_not_read(
+    factory: MessageStoreFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Without `journal`, a search does not go near the journal: nothing
+    of it is listed, no file of it is read.
+    """
+    store = await _journaled_store(factory, tmp_path)
+    ids = await _store_days(store, ["ab", "c", "d"])
+    await store.purge(now=_PURGE_NOW)
+    assert _tree(tmp_path) == ["a", "a/2001", "a/2001/02", "a/2001/02/26.jsonl.gz", "a/2001/02/27.jsonl.gz"]
+
+    listed: list[Path] = []  # the folders whose content was looked for
+    read: list[Path] = []  # the gzip-ed files opened
+    path_glob = Path.glob
+    gzip_open = gzip.open
+
+    def spy_glob(path: Path, *args: Any, **kwargs: Any):
+        listed.append(path)
+        return path_glob(path, *args, **kwargs)
+
+    def spy_gzip_open(file: Path, *args: Any, **kwargs: Any):
+        read.append(file)
+        return gzip_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "glob", spy_glob)
+    monkeypatch.setattr(gzip, "open", spy_gzip_open)
+
+    assert await _search_ids(store) == ids[3:]
+    assert await _search_ids(store, order_by="-timestamp", count=1) == ids[3:]
+    assert await _search_ids(store, start_dt=datetime(2001, 2, 26), end_dt=datetime(2001, 2, 27)) == []
+    assert await _search_ids(store, meta={"exact_state": Message.PENDING}, text="d") == ids[3:]
+    found = await store.search(group_by="state")
+    assert isinstance(found, dict)
+    assert list(found) == [Message.PENDING]
+    assert await _search_ids(store, start_id=ids[3]) == []
+    # (not even to find out that a `start_id` is a purged message)
+    with pytest.raises(ValueError):
+        await store.search(start_id=ids[0])
+    assert listed == []
+    assert read == []
+
+    # asked: the journal is listed, the files of the days the page is made of are read
+    assert await _search_ids(store, journal=True, count=2) == ids[:2]
+    assert listed == [tmp_path / "a"]
+    assert read == [tmp_path / "a/2001/02/26.jsonl.gz"]
+
+
+async def test_search_journal_page_stays_in_its_days(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A page costs the days it takes entries from, in the journal as in
+    the store: one file of the journal per day, read once, and a search
+    with `start_id` begins at the day of that id.
+    """
+    factory = msgstore.FileMessageStoreFactory(
+        tmp_path / "store",
+        journal_path=tmp_path / "journal",
+        purge={"keep_messages": _PURGE_KEEP, "journal_keys": ["finess"]},
+    )
+    store = factory.get_store("a")
+    await store.start()
+
+    # 2 messages a day: 26, 27 and 28 of February, 1, 2 and 3 of March; the first 4 days are purged
+    ids = await _store_days(store, ["ab", "cd", "ef", "gh", "ij", "kl"])
+    await store.purge(now=_PURGE_NOW + timedelta(days=2))
+    assert await _stored_ids(store) == ids[8:]
+
+    journal_dir = tmp_path / "journal/a"
+    read: list[Path] = []  # the files of the journal that were read
+    listed: list[Path] = []  # the folders of the store whose content was listed
+    gzip_open = gzip.open
+    path_iterdir = Path.iterdir
+
+    def spy_gzip_open(file: Path, *args: Any, **kwargs: Any):
+        read.append(file)
+        return gzip_open(file, *args, **kwargs)
+
+    def spy_iterdir(path: Path):
+        if store.base_path in path.parents:
+            listed.append(path)
+        return path_iterdir(path)
+
+    monkeypatch.setattr(gzip, "open", spy_gzip_open)
+    monkeypatch.setattr(Path, "iterdir", spy_iterdir)
+
+    async def tester(expect: list[str], expect_read: list[str], expect_listed: list[str], **search: Any):
+        "a tester walks into a bar- runs into a bar- crawls into a bar-"
+        read.clear()
+        listed.clear()
+        assert await _search_ids(store, journal=True, **search) == expect
+        assert read == [journal_dir / f"{day}.jsonl.gz" for day in expect_read]
+        assert listed == [store.base_path / day for day in expect_listed]
+
+    # a page that ends inside the 2nd day, one that ends with it: the 3rd day is not read
+    await tester(ids[0:3], ["2001/02/26", "2001/02/27"], [], count=3)
+    await tester(ids[0:4], ["2001/02/26", "2001/02/27"], [], count=4)
+    # after the last message of the 2nd day: that day is read
+    # to find the id in it, the days before it are left alone
+    await tester(ids[4:6], ["2001/02/27", "2001/02/28"], [], count=2, start_id=ids[3])
+    # from the journal into the store
+    await tester(ids[6:10], ["2001/02/28", "2001/03/01"], ["2001/03/02"], count=4, start_id=ids[5])
+    # after the last purged message: no other day of the journal is read
+    await tester(ids[8:11], ["2001/03/01"], ["2001/03/02", "2001/03/03"], count=3, start_id=ids[7])
+    # in the store: the journal is left alone
+    await tester(ids[9:11], [], ["2001/03/02", "2001/03/03"], count=2, start_id=ids[8])
+    # reversed: from the last day down, in the store then into the journal
+    reverse = {"order_by": "-timestamp"}
+    await tester(ids[:8:-1], [], ["2001/03/03", "2001/03/02"], count=3, **reverse)
+    await tester(
+        ids[:4:-1], ["2001/03/01", "2001/02/28"], ["2001/03/03", "2001/03/02"], count=7, **reverse
+    )
+    await tester(
+        ids[5:2:-1], ["2001/03/01", "2001/02/28", "2001/02/27"], [], count=3, start_id=ids[6], **reverse
+    )
+    # `text` finds nothing in a purged message: its page is looked for through the whole journal
+    await tester(
+        ids[9:10],
+        ["2001/02/26", "2001/02/27", "2001/02/28", "2001/03/01"],
+        ["2001/03/02", "2001/03/03"],
+        count=3,
+        text="j",
+    )
+    # nothing asked: nothing read
+    await tester([], [], [], count=0)
+
+
+@pytest.mark.parametrize(
+    "factory", [(msgstore.DatabaseMessageStoreFactory, (_NEEDS_TMPFILE,))], indirect=True, ids=lambda p: p[0]
+)
+async def test_search_journal_time_zone_aware_span(factory: MessageStoreFactory, tmp_path: Path):
+    """The database store takes bounds that have a time zone: the journal,
+    which tells the time as the messages do, is cut at the same instants.
+    """
+    store = await _journaled_store(factory, tmp_path)
+    # each day: messages at 08:00, 09:00...; the 26th and the 27th are purged
+    ids = await _store_days(store, ["abc", "de", "fgh"])
+    await store.purge(now=_PURGE_NOW)
+    assert await _stored_ids(store) == ids[5:]
+
+    # the same instants, told in time zones that cannot both be the local one
+    for hours in (11, -11):
+        zone = timezone(timedelta(hours=hours))
+        # from the 2nd message of the first day to the last message of the last day
+        start_dt = datetime(2001, 2, 26, 9).astimezone(zone)
+        end_dt = datetime(2001, 2, 28, 10).astimezone(zone)
+
+        assert await _search_ids(store, start_dt=start_dt, end_dt=end_dt) == ids[5:7]
+        assert await _search_ids(store, journal=True, start_dt=start_dt, end_dt=end_dt) == ids[1:7]
+        assert await _search_ids(store, journal=True, start_dt=start_dt) == ids[1:]
+        assert await _search_ids(store, journal=True, end_dt=end_dt) == ids[:7]
+        # (to the last message of the 27th, a purged one)
+        end_dt = datetime(2001, 2, 27, 9).astimezone(zone)
+        assert await _search_ids(store, journal=True, end_dt=end_dt) == ids[:4]
+        # (from a midnight to the next one, local time: the 27th and nothing else)
+        assert await _search_ids(
+            store,
+            journal=True,
+            start_dt=datetime(2001, 2, 27).astimezone(zone),
+            end_dt=datetime(2001, 2, 28).astimezone(zone),
+        ) == ids[3:5]
 
 
 async def test_get_purged(factory: MessageStoreFactory, tmp_path: Path):
@@ -2098,3 +2651,75 @@ async def test_get_purged(factory: MessageStoreFactory, tmp_path: Path):
     # what is left is retrieved as ever
     assert (await store.get(ids[3]))["message"].payload == "d"
     assert (await store.get_preview_str(ids[3])).payload == "d"
+
+
+async def test_get_purged_tells_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """The file store, whose ids tell their day, says that a message was
+    purged when the journal has its line; the journal is only looked into
+    once an id was not found.
+    """
+    factory = msgstore.FileMessageStoreFactory(
+        tmp_path / "store",
+        journal_path=tmp_path / "journal",
+        purge={"keep_messages": _PURGE_KEEP},
+        purge_by_store={"a": {"journal_keys": ["finess"]}},
+    )
+    store = factory.get_store("a")
+    unjournaled = factory.get_store("unjournaled")
+    await store.start()
+    await unjournaled.start()
+    # 26, 27 and 28 of February
+    ids = await _store_days(store, ["abc", "d", "e"])
+    unjournaled_ids = await _store_days(unjournaled, ["a", "b", "c"])
+    # a message that the purge keeps, for want of a meta to journal
+    store._id2file(ids[1]).with_suffix(".meta").unlink()
+    # one that is gone before the purge: no line for it
+    await store.delete(ids[2])
+    await store.purge(now=_PURGE_NOW)
+    await unjournaled.purge(now=_PURGE_NOW)
+    assert await _stored_ids(store) == [ids[1], ids[4]]
+    assert [line["id"] for line in _journal_lines(tmp_path / "journal/a/2001/02/26.jsonl.gz")] == [ids[0]]
+
+    read: list[Path] = []  # the files of the journal that were read
+    gzip_open = gzip.open
+
+    def spy_gzip_open(file: Path, *args: Any, **kwargs: Any):
+        read.append(file)
+        return gzip_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(gzip, "open", spy_gzip_open)
+
+    # found: the journal is none of its business
+    assert (await store.get(ids[4]))["message"].payload == "e"
+    assert [entry["message"].payload for entry in await store.get_many([ids[4], ids[4]])] == ["e", "e"]
+    assert (await store.get_preview_str(ids[4])).payload == "e"
+    assert read == []
+
+    purged = f"^message '{ids[0]}' was purged"
+    with pytest.raises(MessagePurged, match=purged):
+        await store.get(ids[0])
+    with pytest.raises(MessagePurged, match=purged):
+        await store.get_many([ids[4], ids[0]])
+    with pytest.raises(MessagePurged, match=purged):
+        await store.get_preview_str(ids[0])
+    with pytest.raises(MessagePurged, match=purged):
+        await store.get_msg_content(ids[0])
+    with pytest.raises(MessagePurged, match=f"^message '{ids[3]}' was purged"):
+        await store.get(ids[3])
+    journal_dir = tmp_path / "journal/a"
+    assert read == [journal_dir / "2001/02/26.jsonl.gz"] * 4 + [journal_dir / "2001/02/27.jsonl.gz"]
+
+    # not purged, whatever the journal has of their day: the message that
+    # lost its meta, the one that was deleted, an id that never was
+    for id, error in (
+        (ids[1], f"^no meta stored under '{ids[1]}'$"),
+        (ids[2], f"^no meta stored under '{ids[2]}'$"),
+        ("$#!@", r"^unknown id format '\$#!@'$"),
+    ):
+        with pytest.raises(LookupError, match=error):
+            await store.get(id)
+    with pytest.raises(LookupError, match=f"^no message stored under '{ids[2]}'$"):
+        await store.get_preview_str(ids[2])
+    # purged without a journal: nothing tells
+    with pytest.raises(LookupError, match=f"^no meta stored under '{unjournaled_ids[0]}'$"):
+        await unjournaled.get(unjournaled_ids[0])

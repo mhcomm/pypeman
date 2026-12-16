@@ -39,6 +39,13 @@
   `_clean_day(day)`, `_clean_before(before)` and `_day_select(day, start_dt, end_dt)`.
   `DatabaseMessageStore._delete` now commits: a deletion that no later write committed
   was lost when the connection closed.
+* `MessageStore.search(journal=True)` also gives the purged messages that the journal of
+  the store has a line for: entries under the id they had, with their timestamp, their
+  state and the meta the journal kept, and no payload (`text` and `rtext` never match
+  them). Without it nothing changes, and the journal is not read. A purged message still
+  cannot be replayed, viewed nor previewed. The file store tells that it was purged: the
+  error is the new `pypeman.exceptions.MessagePurged` (a `LookupError`); for the other
+  stores it is not found, as before.
 ## [0.6.7](https://github.com/mhcomm/pypeman/compare/0.6.6...0.6.7)
 * Add python 3.11, 3.12, 3.13 and 3.14 compatibility
 * remove python 3.8 and 3.9 from supported versions

@@ -35,6 +35,8 @@ Messages do not stay for ever when the factory is given a purge policy
 the old ones, and may keep a few of their store-related meta in the
 journal of the store (:class:`StoreJournal`). The `purge` command,
 :class:`pypeman.plugins.purge.PurgePlugin`, does it for a whole project.
+What the journal kept is still found by :meth:`MessageStore.search`,
+when asked to (`journal`).
 """
 
 from __future__ import annotations
@@ -66,6 +68,7 @@ import aiosqlite
 from dateutil import parser as dateutilparser
 from dateutil.relativedelta import relativedelta
 
+from pypeman.exceptions import MessagePurged
 from pypeman.exceptions import PypemanConfigError
 from pypeman.message import DATE_FORMAT as MESSAGE_DATE_FORMAT
 from pypeman.message import Message
@@ -636,14 +639,44 @@ class MessageStore(ABC):
         :return: Message store entry, with the message as it was
             stored and a store-related meta dict.
         :raise LookupError: When the id does not name a stored message.
+            It is a :class:`pypeman.exceptions.MessagePurged` when the
+            message was purged, if the journal has its line and the ids
+            of the store hold the timestamp.
         """
-        meta = await self._get_storemeta(id)
+        try:
+            meta = await self._get_storemeta(id)
+            message = await self._get_message(id)
+        except LookupError:
+            await self._raise_if_purged(id)
+            raise
         return {
             "id": id,
             "meta": meta,
-            "message": await self._get_message(id),
+            "message": message,
             "state": meta["state"],  # TODO: phase out/remove
         }
+
+    async def _raise_if_purged(self, id: str):
+        """(internal) Called once an id was found to name no stored
+        message: when the journal of the store has a line for that id,
+        raise the error that tells the message was purged.
+
+        This is only told by a store whose ids hold the timestamp (see
+        :meth:`_id_timestamp`): the line is then in the file of a known
+        day. For the other stores, every file of the journal would have
+        to be read.
+
+        :param id: Store-dependant id.
+        :raise MessagePurged: When the message was purged.
+        """
+        if self.journal is None:
+            return
+        try:
+            day = (await self._id_timestamp(id)).date()
+        except LookupError:
+            return
+        if any(line["id"] == id for line in self.journal.read_day(day)):
+            raise MessagePurged(f"message {id!r} was purged: only its journal line is left")
 
     async def get_many(self, ids: list[str]) -> list[StoredEntry_]:
         """Retrieve multiple store entries at once.
@@ -829,10 +862,15 @@ class MessageStore(ABC):
         TODO: remove it.
 
         :param id: Store-dependant id.
-        :raise LookupError: When the id does not name a stored message.
+        :raise LookupError: When the id does not name a stored message
+            (as :meth:`get`, it tells when the message was purged).
         :return: go figure.
         """
-        return await self._get_message(id)
+        try:
+            return await self._get_message(id)
+        except LookupError:
+            await self._raise_if_purged(id)
+            raise
 
     async def get_payload_str(self, id: str) -> str:
         """Shorthand to get a representation of the message's payload.
@@ -875,6 +913,7 @@ class MessageStore(ABC):
         text: str | None = None,
         rtext: str | None = None,
         meta: dict[str, str] | None = None,
+        journal: bool = False,
     ) -> list[StoredEntry_] | dict[str, list[StoredEntry_]]:
         """Fetch a list of message entries according to specification.
 
@@ -922,13 +961,30 @@ class MessageStore(ABC):
             request params, are prefixed with "meta_" (eg.
             "meta_state" "meta_rtext_url") but here they no longer are.
 
+        :param journal: When true, the messages that :meth:`purge`
+            deleted are searched too, as far as the journal of the
+            store has a line for them (see :class:`StoreJournal`).
+            Such a message is given under the id it had, with its
+            state and what the journal kept of its meta. Its
+            `message` is a stand-in: an empty message that has the
+            timestamp of the purged one and nothing else of it (no
+            payload, another uuid). It is counted, ordered, grouped
+            and filtered on its meta as a stored one, `start_id` may
+            name it, and neither `text` nor `rtext` match it.
+            A message that is (still, or again) stored is given as
+            stored, whatever the journal has of it.
+
         :return: List of fitting message entries or, if `group_by` is
             given, dict of group to list of fitting message entries.
         """
         logger.debug("searching %r for %s messages, start at %s", self, count, start_id)
 
+        # (a store that has no journal has nothing more to give)
+        journal = journal and self.journal is not None
+
         # early dum check (as per contract, don't call _span_select in this case)
-        if 0 == await self.total():
+        store_is_empty = 0 == await self.total()
+        if store_is_empty and not journal:
             return [] if group_by is None else {}
 
         # TODO: phase out the 'str' option, this should be caller responsibility
@@ -972,19 +1028,50 @@ class MessageStore(ABC):
         meta_filt = _MetaFilt(order_by_meta, group_by_meta, meta)
 
         # the days to walk; what a day holds is only asked for when the walk gets to it
-        span_days = await self._span_days(start_dt, end_dt)
+        # (as per contract, no span selection on an empty store)
+        store_days = [] if store_is_empty else await self._span_days(start_dt, end_dt)
+        span_days = store_days
+        journal_days: list[date] = []
+        # the bounds of the span, written as the timestamp of a journal line
+        journal_start: str | None = None
+        journal_end: str | None = None
+        if journal:
+            # the journal tells the time as the messages do, naive and local: a bound
+            # that has a time zone (the database store takes them) is brought to it
+            journal_start_dt = start_dt
+            if start_dt is not None and start_dt.tzinfo is not None:
+                journal_start_dt = start_dt.astimezone().replace(tzinfo=None)
+            journal_end_dt = end_dt
+            if end_dt is not None and end_dt.tzinfo is not None:
+                journal_end_dt = end_dt.astimezone().replace(tzinfo=None)
+
+            journal_days = self.journal.days(journal_start_dt, journal_end_dt)
+            span_days = sorted({*store_days, *journal_days})
+            if journal_start_dt is not None:
+                journal_start = journal_start_dt.strftime(MESSAGE_DATE_FORMAT)
+            if journal_end_dt is not None:
+                journal_end = journal_end_dt.strftime(MESSAGE_DATE_FORMAT)
+
         days = span_days[::-1] if reverse else span_days
         start_day: date | None = None
         if start_id:
             try:
                 start_day = (await self._id_timestamp(start_id)).date()
             except LookupError:
-                raise ValueError(f"start_id {start_id!r} does not name a stored message")
+                # no message is stored under that id, and the id itself does not tell its day:
+                # it may be a purged message, whose day is the one of the journal file it is in
+                for day in journal_days:
+                    if any(line["id"] == start_id for line in self.journal.read_day(day)):
+                        start_day = day
+                        break
+                if start_day is None:
+                    raise ValueError(f"start_id {start_id!r} does not name a stored message")
             if start_day not in days:
                 raise ValueError(f"start_id {start_id!r} does not name a message of the time span")
             # the walk begins with the day of `start_id`
             days = days[days.index(start_day):]
 
+        days_in_store = set(store_days)
         filtered: list[MessageStore.StoredEntry_] = []
 
         needed = count
@@ -996,12 +1083,40 @@ class MessageStore(ABC):
             # the ids of this day: the bounds of the span only cut its first and its last day
             # (they are handed over as given and never compared to a day: the
             # database store takes time zone aware bounds, a day has no time zone)
-            day_start = datetime(day.year, day.month, day.day)
-            day_ids = await self._day_select(
-                day,
-                start_dt if day == span_days[0] else day_start,
-                end_dt if day == span_days[-1] else day_start + timedelta(days=1),
-            )
+            # The store is only asked about the days it gave: one that is only in the journal has none.
+            day_ids: list[str] = []
+            if day in days_in_store:
+                day_start = datetime(day.year, day.month, day.day)
+                day_ids = await self._day_select(
+                    day,
+                    start_dt if day == store_days[0] else day_start,
+                    end_dt if day == store_days[-1] else day_start + timedelta(days=1),
+                )
+
+            # the journal lines of this day, by id, cut by the same bounds
+            # (timestamps are written in a way that makes them compare as the times they tell)
+            # The journal is looked at now, whoever gave the day, and after the store: a purge that
+            # runs beside may have moved the day since the days were listed, file written first.
+            day_lines: dict[str, StoreJournal.Line_] = {}
+            if journal:
+                day_stored_ids = set(day_ids)
+                for line in self.journal.read_day(day):
+                    if journal_start is not None and line["timestamp"] < journal_start:
+                        continue
+                    if journal_end is not None and journal_end <= line["timestamp"]:
+                        continue
+                    # a message that is still in the store (the purge died before
+                    # deleting it), or in it again, is given as the store has it
+                    if line["id"] not in day_stored_ids:
+                        day_lines[line["id"]] = line
+            if day_lines:
+                # the ids of this day from both, in time order
+                timestamps = {id: line["timestamp"] for id, line in day_lines.items()}
+                for id in day_ids:
+                    timestamps[id] = (await self._id_timestamp(id)).strftime(MESSAGE_DATE_FORMAT)
+                # (the sort is stable: of two that have the same timestamp, the stored one comes first)
+                day_ids = sorted([*day_ids, *day_lines], key=lambda id: timestamps[id])
+
             if reverse:
                 day_ids.reverse()
             if day == start_day:
@@ -1010,6 +1125,9 @@ class MessageStore(ABC):
                 # +1: excluding start id
                 cut = day_ids.index(start_id) + 1
                 day_ids = day_ids[cut:]
+            if day_lines and not payload_filt.nofilt:
+                # a purged message has no payload for `text` or `rtext` to be found in
+                day_ids = [id for id in day_ids if id not in day_lines]
 
             day_len = len(day_ids)
             scan_head = 0
@@ -1020,11 +1138,17 @@ class MessageStore(ABC):
                 grab = min(needed, available)
 
                 scan_ahead = scan_head + grab
-                chunk = (
-                    [await self.get(day_ids[scan_head])]
-                    if 1 == grab  # as per `get_many`'s contract
-                    else await self.get_many(day_ids[scan_head:scan_ahead])
-                )
+                chunk_ids = day_ids[scan_head:scan_ahead]
+                stored_ids = [id for id in chunk_ids if id not in day_lines]
+                stored_entries: list[MessageStore.StoredEntry_] = []
+                if 1 == len(stored_ids):  # as per `get_many`'s contract
+                    stored_entries = [await self.get(stored_ids[0])]
+                elif stored_ids:
+                    stored_entries = await self.get_many(stored_ids)
+                entries = dict(zip(stored_ids, stored_entries))
+                chunk = [
+                    entries[id] if id in entries else self._journal_entry(day_lines[id]) for id in chunk_ids
+                ]
                 filtered.extend(it for it in chunk if payload_filt.filter(it) and meta_filt.filter(it))
 
                 needed = count - len(filtered)
@@ -1046,6 +1170,24 @@ class MessageStore(ABC):
             grouped.setdefault(group(it), []).append(it)
         logger.debug("found %d message(s), in %d group(s)", len(filtered), len(grouped))
         return grouped
+
+    @staticmethod
+    def _journal_entry(line: StoreJournal.Line_) -> StoredEntry_:
+        """(internal) Make the entry that :meth:`search` gives for
+        a purged message out of its journal line.
+
+        :param line: Line of the journal of the store.
+        :return: Entry with a stand-in for the message.
+        """
+        # of the message nothing is left but its timestamp (not even its uuid: an id is opaque)
+        message = Message()
+        message.timestamp = datetime.strptime(line["timestamp"], MESSAGE_DATE_FORMAT)
+        return {
+            "id": line["id"],
+            "meta": {"state": line["state"], **line["meta"]},
+            "message": message,
+            "state": line["state"],
+        }
 
     async def purge(
         self, now: datetime | None = None, dry_run: bool = False, force: bool = False

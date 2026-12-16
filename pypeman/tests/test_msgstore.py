@@ -11,8 +11,10 @@ from typing import Any
 from typing import Literal
 
 import pytest
+from dateutil.relativedelta import relativedelta
 
 from pypeman import msgstore
+from pypeman.exceptions import PypemanConfigError
 from pypeman.message import Message
 from pypeman.msgstore import MessageStore
 from pypeman.msgstore import MessageStoreFactory
@@ -53,9 +55,11 @@ async def factory(request: pytest.FixtureRequest):
     )
 
     # this makes it possible to re-create a factory with the same arguments from within the test
-    def re():
+    # (keyword arguments come on top of them: this is how a test gives a purge policy)
+    def re(**kwargs: Any):
         nonlocal factory
-        factory = cls(*args)
+        factory = cls(*args, **kwargs)
+        setattr(factory, "_re_init_new_tg__testtest", re)
         return factory
 
     factory = cls(*args)
@@ -1020,3 +1024,92 @@ async def test_get_message_metas_skips_corrupt_meta():
 
         metas = await store.get_message_metas()
         assert [m["state"] for m in metas] == [Message.PENDING]
+
+
+_PURGE_KEEP = timedelta(days=2)
+
+
+def _with_purge(factory: MessageStoreFactory, **kwargs: Any) -> MessageStoreFactory:
+    ":return: The factory of the test built again, with a purge policy (see the `factory` fixture)."
+    return getattr(factory, "_re_init_new_tg__testtest")(**kwargs)
+
+
+def _tree(path: Path) -> list[str]:
+    ":return: Everything under a folder."
+    return sorted(child.relative_to(path).as_posix() for child in path.rglob("*"))
+
+
+async def test_list_stores_on_disk(factory: MessageStoreFactory):
+    "Every store the backing storage holds is listed, the ones of a previous run too."
+    assert await factory.list_stores_on_disk() == []
+
+    for store_id in ("b", "a"):
+        store = factory.get_store(store_id)
+        await store.start()
+        await store.store(Message())
+
+    # while stores are in use, and once they are not
+    assert await factory.list_stores_on_disk() == ["a", "b"]
+    for store_id in ("b", "a"):
+        await factory.get_store(store_id).stop()
+    assert await factory.list_stores_on_disk() == ["a", "b"]
+
+    factory = _with_purge(factory)
+    assert factory.list_store() == []
+    # (what is in memory does not outlive its factory)
+    in_memory = isinstance(factory, msgstore.MemoryMessageStoreFactory)
+    assert await factory.list_stores_on_disk() == ([] if in_memory else ["a", "b"])
+
+
+async def test_list_stores_on_disk_creates_nothing(tmp_path: Path):
+    "Listing the stores of a backing storage that is not there yet does not bring it about."
+    assert await msgstore.FileMessageStoreFactory(tmp_path / "store").list_stores_on_disk() == []
+    assert await msgstore.DatabaseMessageStoreFactory(tmp_path / "db.sqlite").list_stores_on_disk() == []
+    assert _tree(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "kwargs, error",
+    [
+        ({"purge": {"keep_message": _PURGE_KEEP}}, "^purge: unknown purge policy key 'keep_message'"),
+        ({"purge_by_store": {"a": {"journal": ["finess"]}}}, r"^purge_by_store\['a'\]: unknown .* 'journal'"),
+        ({"purge": {"keep_messages": 60}}, "^purge: keep_messages must be a timedelta or a relativedelta"),
+        ({"purge_by_store": {"a": {"keep_journal": "5y"}}}, r"^purge_by_store\['a'\]: keep_journal must be"),
+        # (the 60th day of the month, where 60 days were meant)
+        ({"purge": {"keep_messages": relativedelta(day=60)}}, "^purge: keep_messages must be a duration"),
+        # (a duration that goes forward: everything would be too old, the messages to come included)
+        ({"purge": {"keep_messages": timedelta(days=-60)}}, "^purge: keep_messages must not be negative"),
+        (
+            {"purge": {"keep_messages": relativedelta(months=-2)}},
+            "^purge: keep_messages must not be negative",
+        ),
+        (
+            {"purge_by_store": {"a": {"keep_journal": relativedelta(years=1, months=-13)}}},
+            r"^purge_by_store\['a'\]: keep_journal must not be negative",
+        ),
+        ({"journal_path": "j", "purge": {"journal_keys": "finess"}}, "^purge: journal_keys must be"),
+        (
+            {"journal_path": "j", "purge": {"journal_presence_keys": [1]}},
+            "^purge: journal_presence_keys must be",
+        ),
+        ({"purge": {"journal_keys": ["finess"]}}, "^purge: journal keys need a journal_path"),
+        (
+            {"purge_by_store": {"a": {"journal_presence_keys": ["ins"]}}},
+            r"^purge_by_store\['a'\]: journal keys need a journal_path",
+        ),
+    ],
+)
+def test_purge_policy_errors(factory: MessageStoreFactory, kwargs: dict[str, Any], error: str):
+    "A policy the purge could not follow is refused when the factory is built."
+    with pytest.raises(PypemanConfigError, match=error):
+        _with_purge(factory, **kwargs)
+
+
+@pytest.mark.parametrize("journal_path", ["store", "store/journal", "other/../store/journal", "."])
+def test_file_store_journal_path_errors(tmp_path: Path, journal_path: str):
+    "The journal and the file store are apart: neither folder is in the other."
+    with pytest.raises(PypemanConfigError, match="journal_path"):
+        msgstore.FileMessageStoreFactory(tmp_path / "store", journal_path=tmp_path / journal_path)
+
+    # (a name that merely begins like the other one is fine)
+    msgstore.FileMessageStoreFactory(tmp_path / "store", journal_path=tmp_path / "store_journal")

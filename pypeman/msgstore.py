@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from abc import ABC
@@ -55,6 +56,7 @@ from typing import TypedDict
 
 import aiosqlite
 from dateutil import parser as dateutilparser
+from dateutil.relativedelta import relativedelta
 
 from pypeman.exceptions import PypemanConfigError
 from pypeman.message import Message
@@ -71,11 +73,99 @@ class MessageStoreFactory(ABC):
     Note for implementing classes: the constructor is expected to do
     precisely nothing, that is no new dir/file on fs or table in db...
 
+    The factory also holds the purge policy of its stores. A policy is
+    a dict with any of:
+        * `keep_messages`: how long a message stays in the store;
+            a store without it is never purged;
+        * `journal_keys`: names of the store-related meta that the
+            journal of the store keeps, as stored, of a purged message;
+        * `journal_presence_keys`: names of the ones the journal only
+            tells the presence of, never the value (it goes over
+            `journal_keys` for a name that is in both);
+        * `keep_journal`: how long a line stays in the journal;
+            without it the journal is never expired.
+    Both durations are a :class:`datetime.timedelta` or a
+    :class:`dateutil.relativedelta.relativedelta`, and are not
+    negative. A store is journaled when its policy has any journal key.
+
+    :param journal_path: (optional) Directory of the journals. Journal
+        keys cannot go without it.
+    :param purge: (optional) Policy of every store.
+    :param purge_by_store: (optional) Policy of specific stores, by
+        `store_id`; the keys such a policy does not have are taken
+        from `purge`.
+    :raise PypemanConfigError: A policy that cannot be followed.
+
     :abstract:
     """
 
-    def __init__(self):
+    PURGE_POLICY_KEYS = ("keep_messages", "keep_journal", "journal_keys", "journal_presence_keys")
+
+    def __init__(
+        self,
+        *,
+        journal_path: str | PurePath | None = None,
+        purge: dict[str, Any] | None = None,
+        purge_by_store: dict[str, dict[str, Any]] | None = None,
+    ):
         self._stores: dict[str, MessageStore] = {}
+        # sanity check
+        if journal_path is not None and not isinstance(journal_path, (str, PurePath)):
+            raise PypemanConfigError("journal_path must be a path")  # pragma: no cover
+        self.journal_path = None if journal_path is None else Path(journal_path)
+        self._purge = dict(purge or {})
+        self._purge_by_store = {
+            store_id: dict(policy) for store_id, policy in (purge_by_store or {}).items()
+        }
+
+        # a typo fails here, at startup, and not when the purge runs
+        self._check_purge_policy("purge", self._purge)
+        for store_id in self._purge_by_store:
+            self._check_purge_policy(f"purge_by_store[{store_id!r}]", self.purge_policy(store_id))
+
+    def _check_purge_policy(self, name: str, policy: dict[str, Any]):
+        """Refuse a purge policy that cannot be followed.
+
+        :param name: What the error calls the policy.
+        :param policy: Policy of a store, see :meth:`purge_policy`.
+        :raise PypemanConfigError: Telling what is wrong.
+        """
+        for key in policy:
+            if key not in self.PURGE_POLICY_KEYS:
+                known = ", ".join(self.PURGE_POLICY_KEYS)
+                raise PypemanConfigError(f"{name}: unknown purge policy key {key!r} (known: {known})")
+
+        for key in ("keep_messages", "keep_journal"):
+            if key not in policy:
+                continue
+            value = policy[key]
+            if not isinstance(value, (timedelta, relativedelta)):
+                raise PypemanConfigError(
+                    f"{name}: {key} must be a timedelta or a relativedelta, not {value!r}"
+                )
+            # the singular arguments of a relativedelta set a field of the date where the plural
+            # ones shift it: `now - relativedelta(day=60)` is the end of this month, not 60 days ago
+            fields = ("year", "month", "day", "weekday", "hour", "minute", "second", "microsecond")
+            if isinstance(value, relativedelta) and any(getattr(value, it) is not None for it in fields):
+                raise PypemanConfigError(
+                    f"{name}: {key} must be a duration, as relativedelta(days=60); {value!r} sets a date"
+                )
+            # one that goes forward makes everything too old, what is yet to come included
+            now = datetime.now()
+            if now < now - value:
+                raise PypemanConfigError(f"{name}: {key} must not be negative, {value!r} is")
+
+        for key in ("journal_keys", "journal_presence_keys"):
+            if key not in policy:
+                continue
+            value = policy[key]
+            # (a lone str would be taken for the names of its letters)
+            is_list = isinstance(value, (list, tuple, set, frozenset))
+            if not is_list or not all(isinstance(it, str) for it in value):
+                raise PypemanConfigError(f"{name}: {key} must be a list of meta names, not {value!r}")
+
+        if self.journal_path is None and (policy.get("journal_keys") or policy.get("journal_presence_keys")):
+            raise PypemanConfigError(f"{name}: journal keys need a journal_path")
 
     @abstractmethod
     def _new_store(self, store_id: str) -> MessageStore:
@@ -114,11 +204,33 @@ class MessageStoreFactory(ABC):
 
         Remark: this only lists stores instanciated _during this run_
         of the pypeman project; if other stores where once created but
-        are not currently used, they will not appear.
+        are not currently used, they will not appear. For these see
+        :meth:`list_stores_on_disk`.
 
         :return: List.
         """
         return list(self._stores.keys())
+
+    @abstractmethod
+    async def list_stores_on_disk(self) -> list[str]:
+        """List the `store_id` of every store the backing storage
+        holds: the ones created by any run of the pypeman project, be
+        they instanciated during this run or not.
+
+        Note for implementing classes: nothing is created, the backing
+        storage itself may not exist yet.
+
+        :return: Sorted list.
+        """
+
+    def purge_policy(self, store_id: str) -> dict[str, Any]:
+        """Purge policy of a store: the one given for it, completed
+        with the default one (see the class for what it is made of).
+
+        :param store_id: Identifier of the store, instanciated or not.
+        :return: Policy dict; empty when there is nothing to follow.
+        """
+        return {**self._purge, **self._purge_by_store.get(store_id, {})}
 
     async def delete_store(self, store_id: str):
         """Delete the whole store and everything associated with it.
@@ -1002,6 +1114,9 @@ class NullMessageStoreFactory(MessageStoreFactory):  # pragma: no cover
     async def _delete_store(self, store: MessageStore):
         pass
 
+    async def list_stores_on_disk(self) -> list[str]:
+        return []
+
 
 class NullMessageStore(MessageStore):  # pragma: no cover
     # made it a singleton for now, we could instead choose to have
@@ -1060,6 +1175,10 @@ class MemoryMessageStoreFactory(MessageStoreFactory):
         # private usage in friend class
         store._sorted.clear()
         store._mapped.clear()
+
+    async def list_stores_on_disk(self) -> list[str]:
+        # nothing outlives the run: the stores it instanciated are all there is
+        return sorted(self.list_store())
 
 
 class MemoryMessageStore(MessageStore):
@@ -1162,12 +1281,30 @@ class FileMessageStoreFactory(MessageStoreFactory):
     """
 
     # TODO: see if both the parameter and the property names can be harmonized/privatized
-    def __init__(self, path: str | PurePath):
-        super().__init__()
+    def __init__(
+        self,
+        path: str | PurePath,
+        *,
+        journal_path: str | PurePath | None = None,
+        purge: dict[str, Any] | None = None,
+        purge_by_store: dict[str, dict[str, Any]] | None = None,
+    ):
+        super().__init__(journal_path=journal_path, purge=purge, purge_by_store=purge_by_store)
         # sanity check
         if not isinstance(path, (str, PurePath)):
             raise PypemanConfigError("file message store requires a path")  # pragma: no cover
         self.base_path = PurePath(path)
+
+        # every folder of `base_path` is a store, every folder of `journal_path` a journal:
+        # none of the two may hold the other (compared as written, without following any link)
+        if self.journal_path is not None:
+            store_dir = Path(os.path.abspath(self.base_path))
+            journal_dir = Path(os.path.abspath(self.journal_path))
+            if journal_dir.is_relative_to(store_dir) or store_dir.is_relative_to(journal_dir):
+                raise PypemanConfigError(
+                    f"journal_path {self.journal_path} and the store path {self.base_path}"
+                    + " must not be one inside the other"
+                )
 
     def _new_store(self, store_id: str) -> MessageStore:
         # there **must not** be any of these char in `store_id`
@@ -1195,6 +1332,12 @@ class FileMessageStoreFactory(MessageStoreFactory):
             rmrf(store.base_path)
         else:
             logger.warning("deleting file message store that was not started: %r", self.base_path)
+
+    async def list_stores_on_disk(self) -> list[str]:
+        path = Path(self.base_path)
+        if not path.is_dir():
+            return []
+        return sorted(child.name for child in path.iterdir() if child.is_dir())
 
     async def _delete_everything(self):
         await super()._delete_everything()
@@ -1432,8 +1575,15 @@ class DatabaseMessageStoreFactory(MessageStoreFactory):
     change. See :meth:`_start` for detail anyway.
     """
 
-    def __init__(self, path: str | Path):
-        super().__init__()
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        journal_path: str | PurePath | None = None,
+        purge: dict[str, Any] | None = None,
+        purge_by_store: dict[str, dict[str, Any]] | None = None,
+    ):
+        super().__init__(journal_path=journal_path, purge=purge, purge_by_store=purge_by_store)
         # sanity check (Path inherit from PurePath)
         if not isinstance(path, (str, PurePath)):
             raise PypemanConfigError("database message store requires a path")  # pragma: no cover
@@ -1527,6 +1677,21 @@ class DatabaseMessageStoreFactory(MessageStoreFactory):
         finally:
             if not hasattr(self, "_conn"):
                 await conn.close()
+
+    async def list_stores_on_disk(self) -> list[str]:
+        # (connecting would create the database)
+        if not hasattr(self, "_conn") and not self._path.exists():
+            return []
+        # same as in `_delete_store`: a temporary connection when no store is active
+        conn = getattr(self, "_conn", None) or await aiosqlite.connect(self._path)
+        try:
+            tables = await conn.execute_fetchall("SELECT name FROM sqlite_master WHERE type = 'table'")
+        finally:
+            if not hasattr(self, "_conn"):
+                await conn.close()
+        return sorted(
+            name.removesuffix(".stored_entries") for name, in tables if name.endswith(".stored_entries")
+        )
 
     async def _delete_everything(self):
         await super()._delete_everything()

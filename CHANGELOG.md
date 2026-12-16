@@ -10,6 +10,8 @@
   reads no other day folder), so paging through a long history stays cheap. Results are
   unchanged. A `MessageStore` subclass written outside pypeman must now implement
   `_span_days(start_dt, end_dt)` and `_id_timestamp(id)` (see their docstrings).
+* `DatabaseMessageStore._delete` now commits: a deletion that no later write committed was
+  lost when the connection closed.
 ## [0.6.7](https://github.com/mhcomm/pypeman/compare/0.6.6...0.6.7)
 * Add python 3.11, 3.12, 3.13 and 3.14 compatibility
 * remove python 3.8 and 3.9 from supported versions

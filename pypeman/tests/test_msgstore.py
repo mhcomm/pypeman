@@ -234,6 +234,30 @@ async def test_store_persistence(factory: MessageStoreFactory):
             assert msg.ctx[letter]["meta"]["l"] == letter
 
 
+@pytest.mark.parametrize("factory", TESTED_PERSISTENT_STORE_FACTORIES, indirect=True, ids=lambda p: p[0])
+async def test_delete_persistence(factory: MessageStoreFactory):
+    "Delete, shutdown, reboot: what was deleted is gone for good."
+    store = factory.get_store("a")
+    await store.start()
+
+    ids = [await store.store(Message(payload=k)) for k in range(3)]
+    await store.delete(ids[1])
+
+    # pypeman shutdown (only thing that matter is to re-new 'factory' with same params)
+    await store.stop()
+    del store
+
+    # re-create a factory with the exact same arguments
+    factory = getattr(factory, "_re_init_new_tg__testtest")()
+    store = factory.get_store("a")
+    await store.start()
+
+    assert await store.total() == 2
+    with pytest.raises(LookupError):
+        await store.get(ids[1])
+    assert [entry["message"].payload for entry in await store.get_many([ids[0], ids[2]])] == [0, 2]
+
+
 async def test_get_aliases_fake_coverage():
     """Things that might not be needed anymore but are kept for now:
     * get_preview_str

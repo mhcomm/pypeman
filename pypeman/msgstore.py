@@ -1605,8 +1605,11 @@ class DatabaseMessageStore(MessageStore):
 
     async def _delete(self, id: str):
         # no error when `id` didn't exist..
-        await self._db.execute(f'DELETE FROM "{self._store_id}.entries_ctx" WHERE ? = ctx_of', (id,))
-        await self._db.execute(f'DELETE FROM "{self._store_id}.stored_entries" WHERE ? = id', (id,))
+        async with self._db.write_lock():
+            await self._db.execute(f'DELETE FROM "{self._store_id}.entries_ctx" WHERE ? = ctx_of', (id,))
+            await self._db.execute(f'DELETE FROM "{self._store_id}.stored_entries" WHERE ? = id', (id,))
+            # (without it, a deletion that no later write commits is lost when the connection closes)
+            await self._db.commit()
 
     async def _total(self) -> int:
         res = await self._db.execute_fetchall(f'SELECT count(*) FROM "{self._store_id}.stored_entries"', ())

@@ -828,6 +828,76 @@ async def test_search_day_edges(factory: MessageStoreFactory):
     assert await _search_ids(store, start_id=ids[3], count=2, order_by="-timestamp") == ids[2:0:-1]
 
 
+async def test_search_page_stays_in_its_days(monkeypatch: pytest.MonkeyPatch):
+    """A page costs the days it takes entries from, not the whole span:
+    the file store lists and reads no other day folder, and a search
+    with `start_id` begins at the day of that id.
+    """
+    with TemporaryDirectory() as tmpdir:
+        store = msgstore.FileMessageStoreFactory(tmpdir).get_store("a")
+        await store.start()
+
+        # 2 messages a day: 26, 27 and 28 of February, 1, 2 and 3 of March
+        ids = await _store_days(store, ["ab", "cd", "ef", "gh", "ij", "kl"])
+
+        listed: list[Path] = []  # the folders whose content was listed
+        read: set[Path] = set()  # the folders a file was opened in
+        path_iterdir = Path.iterdir
+        path_open = Path.open
+
+        def spy_iterdir(path: Path):
+            listed.append(path)
+            return path_iterdir(path)
+
+        def spy_open(path: Path, *args: Any, **kwargs: Any):
+            read.add(path.parent)
+            return path_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "iterdir", spy_iterdir)
+        monkeypatch.setattr(Path, "open", spy_open)
+
+        async def tester(expect: list[str], expect_listed: list[str], expect_read: list[str], **search: Any):
+            "a tester walks into a bar- runs into a bar- crawls into a bar-"
+            listed.clear()
+            read.clear()
+            assert await _search_ids(store, **search) == expect
+            assert listed == [store.base_path / day for day in expect_listed]
+            assert read == {store.base_path / day for day in expect_read}
+
+        # a page that ends inside the 2nd day
+        await tester(ids[0:3], ["2001/02/26", "2001/02/27"], ["2001/02/26", "2001/02/27"], count=3)
+        # a page that ends with the 2nd day: the 3rd one is not even listed
+        await tester(ids[0:4], ["2001/02/26", "2001/02/27"], ["2001/02/26", "2001/02/27"], count=4)
+        # reversed: from the last day down
+        await tester(
+            ids[:8:-1],
+            ["2001/03/03", "2001/03/02"],
+            ["2001/03/03", "2001/03/02"],
+            count=3,
+            order_by="-timestamp",
+        )
+        # after the last message of the 3rd day: that day is listed
+        # to find the id in it, the days before it are left alone
+        await tester(
+            ids[6:9],
+            ["2001/02/28", "2001/03/01", "2001/03/02"],
+            ["2001/03/01", "2001/03/02"],
+            count=3,
+            start_id=ids[5],
+        )
+        # reversed: the days after the one of `start_id` are left alone
+        await tester(
+            ids[5:2:-1],
+            ["2001/03/01", "2001/02/28", "2001/02/27"],
+            ["2001/02/28", "2001/02/27"],
+            count=3,
+            start_id=ids[6],
+            order_by="-timestamp",
+        )
+        # nothing asked: nothing listed, nothing read
+        await tester([], [], [], count=0)
+
+
 async def test_search_file_store_days_from_elsewhere(tmp_path: Path):
     """The file store keeps to the time of its first and of its last
     message, as it knows them, when a bound of the span is missing. Day

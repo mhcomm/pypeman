@@ -4,6 +4,12 @@
   first entry of the span when a single entry is still needed: a `count=1` search found
   nothing unless the earliest entry matched, and a page could come back one entry short
   or with its first entry twice.
+* `MessageStore.search` walks its time span one day at a time and stops as soon as
+  `count` entries matched; with `start_id` it begins at the day of that id. A page costs
+  the days it takes its entries from instead of the whole span (the file store lists and
+  reads no other day folder), so paging through a long history stays cheap. Results are
+  unchanged. A `MessageStore` subclass written outside pypeman must now implement
+  `_span_days(start_dt, end_dt)` and `_id_timestamp(id)` (see their docstrings).
 ## [0.6.7](https://github.com/mhcomm/pypeman/compare/0.6.6...0.6.7)
 * Add python 3.11, 3.12, 3.13 and 3.14 compatibility
 * remove python 3.8 and 3.9 from supported versions

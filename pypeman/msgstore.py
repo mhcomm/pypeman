@@ -182,10 +182,13 @@ class MessageStore(ABC):
         * :meth:`_get_storemeta`
         * :meth:`_set_storemeta`
         * :meth:`_span_select`
+        * :meth:`_span_days`
+        * :meth:`_id_timestamp`
 
     It may also override:
         * :meth:`_start` -- default is no-op
         * :meth:`_stop` -- default is no-op
+        * :meth:`_day_select` -- default is :meth:`_span_select`
         * :meth:`get_many` -- default might be inefficient
 
     :abstract:
@@ -298,6 +301,67 @@ class MessageStore(ABC):
 
         :param start_dt: (optional) Inclusive lower bound, or None.
         :param end_dt: (optional) Exclusive upper bound, or None.
+        """
+
+    @abstractmethod
+    async def _span_days(self, start_dt: datetime | None, end_dt: datetime | None) -> list[date]:
+        """(implementation) Gather the days of the messages that fall
+        within the given time frame. The day of a message is the date
+        of its timestamp.
+
+        These must be sorted (increasing), each one given once.
+
+        :meth:`search` walks these days, asking :meth:`_day_select`
+        for one day at a time (midnight to midnight) until it has
+        enough. So a day given here that has no message within the
+        time frame is harmless, while the messages of a day left out
+        are never found.
+
+        Note for implementing classes: `start_dt < end_dt` is
+        verified, as well as `self.total() != 0`. This operation is
+        considered cheaper than :meth:`_span_select`.
+
+        :param start_dt: (optional) Inclusive lower bound, or None.
+        :param end_dt: (optional) Exclusive upper bound, or None.
+        """
+
+    async def _day_select(self, day: date, start_dt: datetime | None, end_dt: datetime | None) -> list[str]:
+        """(implementation) Gather the ids for the messages of one day
+        that fall within the given time frame, sorted as with
+        :meth:`_span_select`.
+
+        :meth:`search` walks the days that
+        :meth:`_span_days` gave with it. The time frame it gives
+        holds nothing of another day: it goes from the midnight the
+        day begins with to the next one, or from/to the bound that
+        :meth:`_span_days` was given when the day is the first/last
+        one (the bound is handed over as it was, None included).
+
+        This method is not marked as abstract and thus not required:
+        with such a time frame, :meth:`_span_select` gives the same.
+        It is for a store whose :meth:`_span_select` first checks the
+        time frame against what it knows of its messages: here the
+        day was already told to have some.
+
+        :param day: A day :meth:`_span_days` gave.
+        :param start_dt: (optional) Inclusive lower bound, or None.
+        :param end_dt: (optional) Exclusive upper bound, or None.
+        """
+        return await self._span_select(start_dt, end_dt)
+
+    @abstractmethod
+    async def _id_timestamp(self, id: str) -> datetime:
+        """(implementation) Retrieve the timestamp of a message from
+        its id.
+
+        Note to implementing classes: when the id itself holds the
+        timestamp, there is no need to check that a message is stored
+        under it.
+
+        :param id: Store-dependant id.
+        :return: Timestamp of the message.
+        :raise LookupError: When the timestamp cannot be told: the id
+            does not hold it and does not name a stored message.
         """
 
     async def start(self):
@@ -697,35 +761,64 @@ class MessageStore(ABC):
         payload_filt = _MsgFilt(order_by_payload, group_by_payload, text, rtext)
         meta_filt = _MetaFilt(order_by_meta, group_by_meta, meta)
 
-        span = await self._span_select(start_dt, end_dt)
-        if reverse:
-            span.reverse()
+        # the days to walk; what a day holds is only asked for when the walk gets to it
+        span_days = await self._span_days(start_dt, end_dt)
+        days = span_days[::-1] if reverse else span_days
+        start_day: date | None = None
         if start_id:
-            # +1: excluding start id; note that this already raises if `start_id` is not in
-            cut = span.index(start_id) + 1
-            span = span[cut:]
+            try:
+                start_day = (await self._id_timestamp(start_id)).date()
+            except LookupError:
+                raise ValueError(f"start_id {start_id!r} does not name a stored message")
+            if start_day not in days:
+                raise ValueError(f"start_id {start_id!r} does not name a message of the time span")
+            # the walk begins with the day of `start_id`
+            days = days[days.index(start_day):]
 
         filtered: list[MessageStore.StoredEntry_] = []
 
         needed = count
-        span_len = len(span)
-        scan_head = 0
-        # continuously grab however-many messages needed, filter and append
-        # until fulfilled (0 == needed) or exhausted (scan_head >= span_len)
-        while needed and scan_head < span_len:
-            available = span_len - scan_head
-            grab = min(needed, available)
+        for day in days:
+            # fulfilled; the day of `start_id` is still looked into: a `start_id` that is not in must raise
+            if not needed and day != start_day:
+                break
 
-            scan_ahead = scan_head + grab
-            chunk = (
-                [await self.get(span[scan_head])]
-                if 1 == grab  # as per `get_many`'s contract
-                else await self.get_many(span[scan_head:scan_ahead])
+            # the ids of this day: the bounds of the span only cut its first and its last day
+            # (they are handed over as given and never compared to a day: the
+            # database store takes time zone aware bounds, a day has no time zone)
+            day_start = datetime(day.year, day.month, day.day)
+            day_ids = await self._day_select(
+                day,
+                start_dt if day == span_days[0] else day_start,
+                end_dt if day == span_days[-1] else day_start + timedelta(days=1),
             )
-            filtered.extend(it for it in chunk if payload_filt.filter(it) and meta_filt.filter(it))
+            if reverse:
+                day_ids.reverse()
+            if day == start_day:
+                if start_id not in day_ids:
+                    raise ValueError(f"start_id {start_id!r} does not name a message of the time span")
+                # +1: excluding start id
+                cut = day_ids.index(start_id) + 1
+                day_ids = day_ids[cut:]
 
-            needed = count - len(filtered)
-            scan_head = scan_ahead
+            day_len = len(day_ids)
+            scan_head = 0
+            # continuously grab however-many messages needed, filter and append
+            # until fulfilled (0 == needed) or exhausted (scan_head >= day_len)
+            while needed and scan_head < day_len:
+                available = day_len - scan_head
+                grab = min(needed, available)
+
+                scan_ahead = scan_head + grab
+                chunk = (
+                    [await self.get(day_ids[scan_head])]
+                    if 1 == grab  # as per `get_many`'s contract
+                    else await self.get_many(day_ids[scan_head:scan_ahead])
+                )
+                filtered.extend(it for it in chunk if payload_filt.filter(it) and meta_filt.filter(it))
+
+                needed = count - len(filtered)
+                scan_head = scan_ahead
 
         # a word to (whoever) when :param:`order_by` is by timestamp,
         # ie `order_by_payload == "timestamp"`, `filtered` will always
@@ -945,6 +1038,13 @@ class NullMessageStore(MessageStore):  # pragma: no cover
     async def _span_select(self, start_dt: datetime | None, end_dt: datetime | None) -> list[str]:
         return []
 
+    async def _span_days(self, start_dt: datetime | None, end_dt: datetime | None) -> list[date]:
+        return []
+
+    async def _id_timestamp(self, id: str) -> datetime:
+        """broken invariant: does not return :class:`datetime`"""
+        return NotImplemented
+
 
 class MemoryMessageStoreFactory(MessageStoreFactory):
     """An in-memory message store.
@@ -1040,6 +1140,14 @@ class MemoryMessageStore(MessageStore):
                 end = len(self._sorted)
 
         return [msg["message"]["uuid"] for msg in self._sorted[start:end]]
+
+    async def _span_days(self, start_dt: datetime | None, end_dt: datetime | None) -> list[date]:
+        # everything is at hand: nothing cheaper than the selection itself
+        ids = await self._span_select(start_dt, end_dt)
+        return sorted({self._mapped[id]["timestamp"].date() for id in ids})
+
+    async def _id_timestamp(self, id: str) -> datetime:
+        return self._mapped[id]["timestamp"]
 
 
 class FileMessageStoreFactory(MessageStoreFactory):
@@ -1155,13 +1263,8 @@ class FileMessageStore(MessageStore):
             self._latest = datetime.min
 
         else:
-            res = FileMessageStore._PARSE_ID.match(every[0])
-            ymd_hmsf = res.group("year", "month", "day", "hour", "minute", "second", "microsecond")
-            self._earliest = datetime(*(int(t or 0) for t in ymd_hmsf))
-
-            res = FileMessageStore._PARSE_ID.match(every[-1])
-            ymd_hmsf = res.group("year", "month", "day", "hour", "minute", "second", "microsecond")
-            self._latest = datetime(*(int(t or 0) for t in ymd_hmsf))
+            self._earliest = await self._id_timestamp(every[0])
+            self._latest = await self._id_timestamp(every[-1])
 
     def _dt2dir(self, dt: datetime | date) -> Path:
         """Build the dir path where messages for day `dt` are/would be.
@@ -1248,36 +1351,71 @@ class FileMessageStore(MessageStore):
             json.dump(meta, f)
 
     async def _span_select(self, start_dt: datetime | None, end_dt: datetime | None) -> list[str]:
+        ids: list[str] = []
+        for day in await self._span_days(start_dt, end_dt):
+            # (the whole time frame will do: only the dir of the day is listed)
+            ids.extend(await self._day_select(day, start_dt, end_dt))
+        return ids
+
+    async def _day_select(self, day: date, start_dt: datetime | None, end_dt: datetime | None) -> list[str]:
+        # no degenerate case here: a day that has a dir is listed, be it out of what
+        # `_earliest` and `_latest` tell (they do not know of what another process stores)
+
+        # (same stand-ins for a missing bound as in `_span_days`)
+        start_dt = start_dt or self._earliest
+        end_dt = end_dt or self._latest + timedelta(hours=1)  # as to include the last day
+
+        try:
+            names = sorted(file.name for file in self._dt2dir(day).iterdir())
+        # the dir is gone since `_span_days` saw it: a purge runs beside
+        except FileNotFoundError:
+            return []
+
+        ids: list[str] = []
+        for name in names:
+            # check it's a well-formed id
+            res = FileMessageStore._PARSE_ID.match(name)
+            if not res:
+                continue
+            # check its dt is within span
+            ymd_hmsf = res.group("year", "month", "day", "hour", "minute", "second", "microsecond")
+            if start_dt <= datetime(*(int(t or 0) for t in ymd_hmsf)) < end_dt:
+                ids.append(name)
+
+        return ids
+
+    async def _span_days(self, start_dt: datetime | None, end_dt: datetime | None) -> list[date]:
         # test degenerate cases first
         if start_dt and self._latest < start_dt:
             return []
         if end_dt and end_dt <= self._earliest:
             return []
 
+        # (same stand-ins for a missing bound as in `_day_select`)
         start_dt = start_dt or self._earliest
         end_dt = end_dt or self._latest + timedelta(hours=1)  # as to include the last day
 
         start_date = start_dt.date()
-        end_date = end_dt.date()
+        # `end_dt` is excluded: when it is a midnight, the day it begins is not of the span
+        end_date = (end_dt - timedelta.resolution).date()
         one_day = timedelta(days=1)
 
-        ids: list[str] = []
+        # the days that have a dir; what a dir holds is not looked at
+        days: list[date] = []
         current_date = start_date
         while current_date <= end_date:
-            dir = self._dt2dir(current_date)
-            if dir.is_dir():
-                for file in sorted(dir.iterdir(), key=lambda file: file.name):
-                    # check it's a well-formed id
-                    res = FileMessageStore._PARSE_ID.match(file.name)
-                    if not res:
-                        continue
-                    # check its dt is within span
-                    ymd_hmsf = res.group("year", "month", "day", "hour", "minute", "second", "microsecond")
-                    if start_dt <= datetime(*(int(t or 0) for t in ymd_hmsf)) < end_dt:
-                        ids.append(file.name)
+            if self._dt2dir(current_date).is_dir():
+                days.append(current_date)
             current_date += one_day
 
-        return ids
+        return days
+
+    async def _id_timestamp(self, id: str) -> datetime:
+        res = FileMessageStore._PARSE_ID.match(id)
+        if not res:
+            raise LookupError(f"unknown id format {id!r}")
+        ymd_hmsf = res.group("year", "month", "day", "hour", "minute", "second", "microsecond")
+        return datetime(*(int(t or 0) for t in ymd_hmsf))
 
 
 # TODO: this is specific to the FileMessageStore, remove the top-level alias
@@ -1526,6 +1664,7 @@ class DatabaseMessageStore(MessageStore):
             await self._db.commit()
 
     async def _span_select(self, start_dt: datetime | None, end_dt: datetime | None) -> list[str]:
+        # (same time frame as in `_span_days`)
         ids = await self._db.execute_fetchall(
             f"""
  SELECT id FROM "{self._store_id}.stored_entries"
@@ -1539,6 +1678,29 @@ class DatabaseMessageStore(MessageStore):
             ),
         )
         return [id for id, in ids]
+
+    async def _span_days(self, start_dt: datetime | None, end_dt: datetime | None) -> list[date]:
+        # (same time frame as in `_span_select`)
+        timestamps = await self._db.execute_fetchall(
+            f"""
+ SELECT timestamp FROM "{self._store_id}.stored_entries"
+ WHERE ? <= timestamp AND timestamp < ?
+ """,
+            (
+                0 if start_dt is None else start_dt.timestamp(),
+                10**10 if end_dt is None else end_dt.timestamp(),
+            ),
+        )
+        return sorted({datetime.fromtimestamp(timestamp).date() for timestamp, in timestamps})
+
+    async def _id_timestamp(self, id: str) -> datetime:
+        res = await self._db.execute_fetchall(
+            f'SELECT timestamp FROM "{self._store_id}.stored_entries" WHERE ? = id',
+            (id,),
+        )
+        if not res:
+            raise LookupError(f"no message stored under {id!r}")
+        return datetime.fromtimestamp(res[0][0])
 
     # overrides base method with a more efficient approach (way fewer queries)
     async def get_many(self, ids: list[str]):

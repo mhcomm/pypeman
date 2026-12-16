@@ -27,6 +27,7 @@ from dateutil import parser as dateutilparser
 from pypeman.channels import BaseChannel
 from pypeman.channels import all_channels
 from pypeman.channels import get_channel
+from pypeman.exceptions import MessagePurged
 from pypeman.message import Message
 
 logger = getLogger(__name__)
@@ -75,6 +76,10 @@ def _remote_proc(rfn: Callable[_P_, Awaitable[_R_]]):
             req = maybe_req_or_ws
             try:
                 res = await rfn(**req.match_info, **req.rel_url.query)
+            except MessagePurged as e:
+                # (a reason phrase without the detail, for the reason told below)
+                logger.info("%s gone: %s", req.rel_url, e)
+                raise web.HTTPGone(reason="purged")
             except LookupError as e:
                 # the detail carries user-controlled text (the url
                 # id): a newline in it makes aiohttp reject the
@@ -207,10 +212,15 @@ async def list_msgs(*, channelname: str, **search_kwargs: str) -> ListMsgs_:
 
     Like other remote procedure, all arguments are plain str and thus
     'meta'-based searches must use `'meta_..'`.
+
+    `journal` ("1" or "true"; "0" or "false" to say no) also lists the
+    purged messages that the journal of the store has a line for: what
+    is left of them is their id, timestamp, state and a few meta. The
+    `total` remains the number of messages in the store.
     """
     # validate and convert arguments as needed,
     # at the same time collect the meta-based args
-    kwargs: dict[str, str | int | datetime] = {}
+    kwargs: dict[str, str | int | bool | datetime] = {}
     metargs: dict[str, str] = {}
 
     for name, val in search_kwargs.items():
@@ -224,6 +234,10 @@ async def list_msgs(*, channelname: str, **search_kwargs: str) -> ListMsgs_:
                 raise ValueError(f"`group_by` cannot be {val!r}")
         elif name in {"start_dt", "end_dt"}:
             val = dateutilparser.isoparse(val)
+        elif name == "journal":
+            if val not in {"1", "true", "0", "false"}:
+                raise ValueError(f"`journal` cannot be {val!r}")
+            val = val in {"1", "true"}
 
         elif name.startswith("meta_"):
             metargs[name[5:]] = val

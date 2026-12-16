@@ -214,19 +214,23 @@ class RemoteAdminShell(Cmd):
         This is a mostly direct call to the channel's message store's
         `search` (:meth:`MessageStore.search`). It will accept mostly
         the same arguments. 'meta'-based searches must use `'meta_..'`.
+        `journal=1` also lists the purged messages the store has
+        a journal line for (they cannot be viewed nor replayed).
 
         Examples:
             (Cmd) select my_channel
             (Cmd) list start_dt='2025-10-10 15:30' end_dt='2025-10-10 17' order_by=timestamp
             (Cmd) list start_dt=2024 end_dt=2025 group_by=status
+            (Cmd) list start_dt=2024 end_dt=2025 journal=1
         """
         kwargs = self._arg_extract_kwargs(search, ["start_dt", "end_dt", "order_by"])
 
         result = await methods.list_msgs(self._ws, channelname=channelname, **kwargs)
-        if not result["total"]:
+        messages = result["messages"]
+        # (a store left empty by the purge may still have purged messages to list)
+        if not result["total"] and not messages:
             self.stdout.write("No message yet.\n")
             return
-        messages = result["messages"]
 
         if isinstance(messages, list):
             for msg in messages:
@@ -261,7 +265,7 @@ class RemoteAdminShell(Cmd):
             given = text[len("start_id="):]
             return [f"start_id={id}" for id in self._known_msg_ids if id.startswith(given)]
 
-        flate = {"count=", "start_id=", "start_dt=", "end_dt=", "text=", "rtext=", "meta_"}
+        flate = {"count=", "start_id=", "start_dt=", "end_dt=", "text=", "rtext=", "meta_", "journal="}
         ordre = {f"order_by={v}" for v in {"timestamp", "state", "-timestamp", "-state"}}
         grope = {f"group_by={v}" for v in {"state"}}
         return [w for w in {*flate, *ordre, *grope} if w.startswith(text)]

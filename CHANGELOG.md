@@ -42,10 +42,12 @@
 * `MessageStore.search(journal=True)` also gives the purged messages that the journal of
   the store has a line for: entries under the id they had, with their timestamp, their
   state and the meta the journal kept, and no payload (`text` and `rtext` never match
-  them). Without it nothing changes, and the journal is not read. A purged message still
-  cannot be replayed, viewed nor previewed. The file store tells that it was purged: the
-  error is the new `pypeman.exceptions.MessagePurged` (a `LookupError`); for the other
-  stores it is not found, as before.
+  them). The admin API takes it as `journal=1` (`GET /channels/<name>/messages?journal=1`,
+  `list journal=1` in the shell), with an answer of the same shape. Without it nothing
+  changes, and the journal is not read. A purged message still cannot be replayed, viewed
+  nor previewed. The file store tells that it was purged: the error is the new
+  `pypeman.exceptions.MessagePurged` (a `LookupError`), and the admin API answers 410
+  where an unknown id gets 404; for the other stores it is not found, as before.
 ## [0.6.7](https://github.com/mhcomm/pypeman/compare/0.6.6...0.6.7)
 * Add python 3.11, 3.12, 3.13 and 3.14 compatibility
 * remove python 3.8 and 3.9 from supported versions

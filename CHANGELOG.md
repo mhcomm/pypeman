@@ -21,6 +21,19 @@
   a public format. The journal is expired by whole months, after `keep_journal`. A policy
   that cannot be followed (a negative duration is one) raises `PypemanConfigError` when
   the factory is built.
+* New command `pypeman purge [--dry-run] [--force] [STORE_ID ...]` (`PurgePlugin`, on by default),
+  meant for a cron, beside the running pypeman: it purges the stores named, or every
+  store found on disk (the ones whose channel is gone too), prints one line per store,
+  and exits with 1 when anything went wrong, or when the project has no message store
+  at all (the settings of another project). It starts no channel nor endpoint, and
+  leaves the retry stores alone. A store whose journal folder exists while its policy
+  names no journal key (any more) is not purged, which is an error; a journal that has
+  neither a store nor a policy is kept, with a warning. `--force` deletes these journals
+  (the store is then purged) and, as a whole, the stores that no channel uses; it is
+  meant to be run by hand, after `--dry-run --force`, which tells where each of them
+  is. When several factories find the same store (they were given the same folder), the
+  store of a channel is purged by the factory of that channel only, and a store that no
+  channel uses is not purged, which is an error.
 * For the purge, a `MessageStoreFactory` subclass written outside pypeman must now
   implement `list_stores_on_disk()`; a `MessageStore` subclass may implement
   `_clean_day(day)`, `_clean_before(before)` and `_day_select(day, start_dt, end_dt)`.

@@ -980,8 +980,8 @@ async def test_search_file_store_days_from_elsewhere(tmp_path: Path):
 
 async def test_span_select_day_folder_gone_meanwhile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """The file store lists a span one day folder after the other: one
-    that is removed meanwhile has nothing to give, and does not fail the
-    listing.
+    that is removed meanwhile (the `purge` command runs beside the
+    server) has nothing to give, and does not fail the listing.
     """
     store = msgstore.FileMessageStoreFactory(tmp_path).get_store("a")
     await store.start()
@@ -1678,7 +1678,8 @@ async def test_purge_file_store_folders_without_message(tmp_path: Path):
 
 async def test_purge_file_store_day_from_elsewhere(tmp_path: Path):
     """A day folder that came after the last message the file store
-    knows of is purged as the others: its messages have their line in
+    knows of (the server stored it while the `purge` command was
+    starting) is purged as the others: its messages have their line in
     the journal before they go.
     """
     factory = msgstore.FileMessageStoreFactory(

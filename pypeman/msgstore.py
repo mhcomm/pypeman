@@ -33,7 +33,8 @@ a more hands-on access to it on a running pypeman project.
 Messages do not stay for ever when the factory is given a purge policy
 (see :class:`MessageStoreFactory`): :meth:`MessageStore.purge` deletes
 the old ones, and may keep a few of their store-related meta in the
-journal of the store (:class:`StoreJournal`).
+journal of the store (:class:`StoreJournal`). The `purge` command,
+:class:`pypeman.plugins.purge.PurgePlugin`, does it for a whole project.
 """
 
 from __future__ import annotations
@@ -288,9 +289,11 @@ class MessageStoreFactory(ABC):
         }
 
     async def delete_store(self, store_id: str):
-        """Delete the whole store and everything associated with it.
+        """Delete the whole store and everything associated with it,
+        its journal aside (see :meth:`StoreJournal.delete`).
 
-        Really only meant to be used in testing.
+        Meant for testing, and for the `purge` command when it is told
+        to delete the stores that no channel uses.
         !CAUTION! this cannot be undone.
 
         This is a method on the factory and not on the store for book

@@ -24,10 +24,12 @@ class RetryFileMsgStore(FileMessageStore):
     """
     STOPPED = "STOPPED"
     RETRY_MODE = "RETRY_MODE"
+    # the folder, under the path given, that holds the retry stores of every channel
+    DIR_NAME = "retry_store"
     state = None
 
     def __init__(self, *args, path, channel, retry_delay=60, **kwargs):
-        path = os.path.join(path, "retry_store")
+        path = os.path.join(path, self.DIR_NAME)
         self.retry_delay = retry_delay  # delay in seconds between retries
         self.channel = channel
         self.state = self.STOPPED

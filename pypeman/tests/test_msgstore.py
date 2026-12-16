@@ -1,7 +1,9 @@
 
+import shutil
 from contextlib import ExitStack
 from datetime import datetime
 from datetime import timedelta
+from pathlib import Path
 from re import error as ReError
 from tempfile import TemporaryDirectory
 from tempfile import NamedTemporaryFile
@@ -12,6 +14,7 @@ import pytest
 
 from pypeman import msgstore
 from pypeman.message import Message
+from pypeman.msgstore import MessageStore
 from pypeman.msgstore import MessageStoreFactory
 
 _NEEDS_TMPFILE = object()
@@ -618,6 +621,287 @@ async def test_search_filter_order_group():
             "okiuki": {1},
         },
     )
+
+
+# the search tests below are about days, which each store class handles
+# its own way: they run on every one of them
+
+
+async def _store_days(store: MessageStore, days: list[str]) -> list[str]:
+    """Store one message per character (its payload), one string of
+    `days` per day; an empty string leaves its day without any message.
+
+    :return: The ids, in time order.
+    """
+    ids: list[str] = []
+    for day, payloads in enumerate(days):
+        for hour, payload in enumerate(payloads):
+            msg = Message(payload=payload)
+            # (the days run over the end of a month)
+            msg.timestamp = datetime(2001, 2, 26, 8) + timedelta(days=day, hours=hour)
+            ids.append(await store.store(msg))
+    return ids
+
+
+async def _search_ids(store: MessageStore, **search_kwargs: Any) -> list[str]:
+    ":return: The ids of what a search without `group_by` finds, in order."
+    found = await store.search(**search_kwargs)
+    assert isinstance(found, list)  # (mostly for type hints)
+    return [entry["id"] for entry in found]
+
+
+async def test_search_pages_across_days(factory: MessageStoreFactory):
+    "Paging with `count` and `start_id` goes through every day, in both directions."
+    store = factory.get_store("a")
+    await store.start()
+
+    # 14 messages, none on the 4th day
+    ids = await _store_days(store, ["abc", "de", "fghij", "", "k", "lmn"])
+
+    async def pages(count: int, order_by: str) -> list[list[str]]:
+        "the pages of a caller that goes on until one comes back short"
+        got: list[list[str]] = []
+        start_id = None
+        # (no more pages than messages: a search that does not move on fails the test, it does not hang it)
+        for _ in ids:
+            page = await _search_ids(store, count=count, start_id=start_id, order_by=order_by)
+            got.append(page)
+            if len(page) < count:
+                break
+            start_id = page[-1]
+        return got
+
+    # pages end inside a day (4), with a day (5: the first one) or with the store (7)
+    assert await pages(4, "timestamp") == [ids[0:4], ids[4:8], ids[8:12], ids[12:14]]
+    assert await pages(5, "timestamp") == [ids[0:5], ids[5:10], ids[10:14]]
+    assert await pages(7, "timestamp") == [ids[0:7], ids[7:14], []]
+    # same, reversed (4: the first page ends with a day)
+    ids.reverse()
+    assert await pages(4, "-timestamp") == [ids[0:4], ids[4:8], ids[8:12], ids[12:14]]
+    assert await pages(5, "-timestamp") == [ids[0:5], ids[5:10], ids[10:14]]
+    assert await pages(7, "-timestamp") == [ids[0:7], ids[7:14], []]
+
+
+async def test_search_start_id_inside_day(factory: MessageStoreFactory):
+    "`start_id` may be anywhere in its day: the search goes on right after it."
+    store = factory.get_store("a")
+    await store.start()
+
+    ids = await _store_days(store, ["abc", "defg", "h", "ij"])
+
+    # the rest of its day, then the days after
+    assert await _search_ids(store, start_id=ids[4]) == ids[5:]
+    assert await _search_ids(store, start_id=ids[4], count=1) == ids[5:6]
+    assert await _search_ids(store, start_id=ids[4], count=4) == ids[5:9]
+    # reversed: what comes before it in its day, then the days before
+    assert await _search_ids(store, start_id=ids[5], order_by="-timestamp") == ids[4::-1]
+    assert await _search_ids(store, start_id=ids[5], order_by="-timestamp", count=3) == ids[4:1:-1]
+    # the last one of its day (reversed: the first one): the next day comes
+    assert await _search_ids(store, start_id=ids[6], count=2) == ids[7:9]
+    assert await _search_ids(store, start_id=ids[3], order_by="-timestamp", count=2) == ids[2:0:-1]
+    # nothing comes after the last one of the store, and nothing is found when nothing is asked
+    assert await _search_ids(store, start_id=ids[9]) == []
+    assert await _search_ids(store, start_id=ids[0], order_by="-timestamp") == []
+    assert await _search_ids(store, start_id=ids[4], count=0) == []
+
+    # an id that names no stored message throws, even when nothing is asked: one that
+    # never was, one whose day keeps other messages, one whose day is left without any
+    # (and the error tells which id)
+    await store.delete(ids[4])
+    await store.delete(ids[7])
+    for gone in ("$#!@", ids[4], ids[7]):
+        for count in (3, 0):
+            with pytest.raises(ValueError) as refusal:
+                await store.search(start_id=gone, count=count)
+            assert gone in str(refusal.value)
+
+
+async def test_search_filter_across_days(factory: MessageStoreFactory):
+    "A filter that drops whole days still fills its page from the days after."
+    store = factory.get_store("a")
+    await store.start()
+
+    # only the "o" ones match: none on the 2nd and 4th days
+    ids = await _store_days(store, ["o-o", "---", "-o", "--", "oo-o"])
+    matching = [ids[k] for k in (0, 2, 7, 10, 11, 13)]
+
+    assert await _search_ids(store, text="o") == matching
+    assert await _search_ids(store, text="o", count=4) == matching[:4]
+    assert await _search_ids(store, text="o", count=2, start_id=matching[1]) == matching[2:4]
+    # (`start_id` itself needs not match)
+    assert await _search_ids(store, text="o", count=2, start_id=ids[4]) == matching[2:4]
+    # same, reversed
+    assert await _search_ids(store, text="o", count=4, order_by="-timestamp") == matching[:1:-1]
+    assert await _search_ids(
+        store, text="o", count=2, start_id=matching[3], order_by="-timestamp"
+    ) == [matching[2], matching[1]]
+
+
+async def test_search_count_then_order_across_days(factory: MessageStoreFactory):
+    "`count` picks entries in time order through the days; only then are they sorted or grouped."
+    store = factory.get_store("a")
+    await store.start()
+
+    ids = await _store_days(store, ["ab", "cd", "ef"])
+    await store.change_message_state(ids[0], Message.PROCESSED)
+    await store.change_message_state(ids[1], Message.ERROR)
+    await store.change_message_state(ids[3], Message.ERROR)
+    await store.change_message_state(ids[4], Message.REJECTED)
+
+    # (states are sorted alphabetically; with the same state, the walk order is kept)
+    assert await _search_ids(store, count=3, order_by="state") == [ids[1], ids[2], ids[0]]
+    assert await _search_ids(store, count=5, order_by="state") == [ids[k] for k in (1, 3, 2, 0, 4)]
+    assert await _search_ids(store, count=3, order_by="-state") == [ids[4], ids[5], ids[3]]
+    assert await _search_ids(store, count=5, order_by="-state") == [ids[k] for k in (4, 5, 2, 3, 1)]
+
+    found = await store.search(count=4, group_by="state")
+    assert isinstance(found, dict)  # (mostly for type hints)
+    assert {group: [entry["id"] for entry in entries] for group, entries in found.items()} == {
+        Message.PROCESSED: [ids[0]],
+        Message.ERROR: [ids[1], ids[3]],
+        Message.PENDING: [ids[2]],
+    }
+
+    # a filter on a meta, from one day to another
+    in_error = {"exact_state": Message.ERROR}
+    assert await _search_ids(store, meta=in_error, count=1, start_id=ids[1]) == [ids[3]]
+    assert await _search_ids(store, meta=in_error, count=1, order_by="-timestamp") == [ids[3]]
+
+
+async def test_search_span_inside_days(factory: MessageStoreFactory):
+    "`start_dt` and `end_dt` cut the first and the last day, whatever the direction."
+    store = factory.get_store("a")
+    await store.start()
+
+    # each day: messages at 08:00, 09:00...
+    ids = await _store_days(store, ["abc", "de", "fgh"])
+    # from the 2nd message of the first day (bound included)
+    # to the last message of the last day (bound excluded)
+    span = {"start_dt": datetime(2001, 2, 26, 9), "end_dt": datetime(2001, 2, 28, 10)}
+
+    assert await _search_ids(store, **span) == ids[1:7]
+    assert await _search_ids(store, **span, order_by="-timestamp") == ids[6:0:-1]
+    assert await _search_ids(store, **span, count=2) == ids[1:3]
+    assert await _search_ids(store, **span, count=2, order_by="-timestamp") == ids[6:4:-1]
+    assert await _search_ids(store, **span, start_id=ids[2]) == ids[3:7]
+    assert await _search_ids(store, **span, start_id=ids[5], order_by="-timestamp") == ids[4:0:-1]
+    # a single bound
+    assert await _search_ids(store, start_dt=span["start_dt"]) == ids[1:]
+    assert await _search_ids(store, end_dt=span["end_dt"], order_by="-timestamp") == ids[6::-1]
+    # both bounds in the same day
+    assert await _search_ids(store, start_dt=datetime(2001, 2, 28, 9), end_dt=span["end_dt"]) == [ids[6]]
+    # bounds at midnight
+    assert await _search_ids(store, start_dt=datetime(2001, 2, 27), end_dt=datetime(2001, 2, 28)) == ids[3:5]
+
+    # a `start_id` out of the span throws, and the error tells
+    # which id: left out of the first day, of the last day
+    for start_id in (ids[0], ids[7]):
+        with pytest.raises(ValueError) as refusal:
+            await store.search(**span, start_id=start_id)
+        assert start_id in str(refusal.value)
+    # or in a day the span has nothing of
+    with pytest.raises(ValueError) as refusal:
+        await store.search(start_dt=datetime(2001, 2, 27), start_id=ids[0])
+    assert ids[0] in str(refusal.value)
+
+
+async def test_search_day_edges(factory: MessageStoreFactory):
+    "A message at midnight is of the day that begins, the one right before it of the day that ends."
+    store = factory.get_store("a")
+    await store.start()
+
+    midnights = [datetime(2001, 2, 27), datetime(2001, 2, 28), datetime(2001, 3, 1)]
+    ids: list[str] = []
+    for midnight in midnights:
+        for timestamp in (midnight - timedelta(microseconds=1), midnight):
+            msg = Message()
+            msg.timestamp = timestamp
+            ids.append(await store.store(msg))
+
+    assert await _search_ids(store) == ids
+    assert await _search_ids(store, order_by="-timestamp") == ids[::-1]
+    # one day, from its midnight to the next one
+    assert await _search_ids(store, start_dt=midnights[0], end_dt=midnights[1]) == ids[1:3]
+    assert await _search_ids(store, start_dt=midnights[1], end_dt=midnights[2]) == ids[3:5]
+    # from one day to the next, and back
+    assert await _search_ids(store, start_id=ids[2], count=2) == ids[3:5]
+    assert await _search_ids(store, start_id=ids[3], count=2, order_by="-timestamp") == ids[2:0:-1]
+
+
+async def test_search_file_store_days_from_elsewhere(tmp_path: Path):
+    """The file store keeps to the time of its first and of its last
+    message, as it knows them, when a bound of the span is missing. Day
+    folders that came from elsewhere (another process, a backup that was
+    restored) out of these are searched as the others when the bounds
+    given reach them.
+    """
+    store = msgstore.FileMessageStoreFactory(tmp_path).get_store("a")
+    await store.start()
+    # 27 and 28 of February, 1 of March
+    ids = await _store_days(store, ["", "a", "b", "c"])
+
+    # another process: 2 days before the ones the store knows of, 2 days after
+    elsewhere = msgstore.FileMessageStoreFactory(tmp_path).get_store("a")
+    await elsewhere.start()
+    before_ids: list[str] = []
+    after_ids: list[str] = []
+    for timestamp in (datetime(2001, 2, 24, 8), datetime(2001, 2, 25, 8)):
+        msg = Message()
+        msg.timestamp = timestamp
+        before_ids.append(await elsewhere.store(msg))
+    for timestamp in (datetime(2001, 3, 3, 8), datetime(2001, 3, 4, 8)):
+        msg = Message()
+        msg.timestamp = timestamp
+        after_ids.append(await elsewhere.store(msg))
+    every = [*before_ids, *ids, *after_ids]
+
+    span = {"start_dt": datetime(2001, 2, 20), "end_dt": datetime(2001, 3, 10)}
+    assert await _search_ids(store, **span) == every
+    assert await _search_ids(store, **span, order_by="-timestamp") == every[::-1]
+    assert await _search_ids(store, **span, count=1) == every[:1]
+    assert await _search_ids(store, **span, count=1, order_by="-timestamp") == every[-1:]
+    assert await _search_ids(store, **span, count=3, start_id=every[0]) == every[1:4]
+    reverse = {"order_by": "-timestamp"}
+    assert await _search_ids(store, **span, count=3, start_id=every[6], **reverse) == every[5:2:-1]
+    # a span that cuts the first and the last of these days
+    assert await _search_ids(
+        store, start_dt=datetime(2001, 2, 24, 9), end_dt=datetime(2001, 3, 4, 8)
+    ) == every[1:6]
+    # a missing bound is the first or the last message the store knows of
+    assert await _search_ids(store, start_dt=span["start_dt"]) == [*before_ids, *ids]
+    assert await _search_ids(store, end_dt=span["end_dt"]) == [*ids, *after_ids]
+    assert await _search_ids(store) == ids
+    # and a span that is all out of what the store knows of finds nothing
+    assert await _search_ids(store, start_dt=datetime(2001, 3, 2), end_dt=span["end_dt"]) == []
+    assert await _search_ids(store, start_dt=span["start_dt"], end_dt=datetime(2001, 2, 26)) == []
+
+
+async def test_span_select_day_folder_gone_meanwhile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """The file store lists a span one day folder after the other: one
+    that is removed meanwhile has nothing to give, and does not fail the
+    listing.
+    """
+    store = msgstore.FileMessageStoreFactory(tmp_path).get_store("a")
+    await store.start()
+    # 26, 27 and 28 of February
+    ids = await _store_days(store, ["a", "b", "c"])
+    await store.change_message_state(ids[2], Message.PROCESSED)
+
+    path_iterdir = Path.iterdir
+
+    def iterdir_then_purge(path: Path):
+        listing = list(path_iterdir(path))
+        # once the first day is listed, the second one goes
+        if path == store.base_path / "2001/02/26":
+            shutil.rmtree(store.base_path / "2001/02/27")
+        return iter(listing)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir_then_purge)
+
+    metas = await store.get_message_metas(datetime(2001, 2, 26), datetime(2001, 3, 1))
+
+    assert [meta["state"] for meta in metas] == [Message.PENDING, Message.PROCESSED]
+    assert not (store.base_path / "2001/02/27").exists()
 
 
 async def test_get_message_metas_skips_corrupt_meta():

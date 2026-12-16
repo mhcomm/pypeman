@@ -330,6 +330,8 @@ async def test_span_select_many(factory: MessageStoreFactory):
     await tester(None, None, slice(9))
     # result should be start inclusive and end exclusive
     await tester(msgs[2].timestamp, msgs[4].timestamp, slice(2, 4))
+    # span that falls between two messages
+    await tester(msgs[2].timestamp + timedelta(0.25), msgs[2].timestamp + timedelta(0.75), slice(0))
 
 
 async def test_get_message_metas(factory: MessageStoreFactory):

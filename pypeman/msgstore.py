@@ -1033,7 +1033,8 @@ class MemoryMessageStore(MessageStore):
             # no `else`: degenerate cases test ensure it's found
 
         if end_dt is not None:
-            for end in range(start + 1, len(self._sorted)):
+            # (from `start` itself: the first entry past `start_dt` may be past `end_dt` too)
+            for end in range(start, len(self._sorted)):
                 if end_dt <= self._sorted[end]["timestamp"]:
                     break  # end found
             else:

@@ -4,6 +4,8 @@
   first entry of the span when a single entry is still needed: a `count=1` search found
   nothing unless the earliest entry matched, and a page could come back one entry short
   or with its first entry twice.
+* The memory message store no longer gives the next message for a time span that falls
+  between two messages: such a span holds none.
 ## [0.6.7](https://github.com/mhcomm/pypeman/compare/0.6.6...0.6.7)
 * Add python 3.11, 3.12, 3.13 and 3.14 compatibility
 * remove python 3.8 and 3.9 from supported versions

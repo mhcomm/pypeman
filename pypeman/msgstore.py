@@ -29,15 +29,22 @@ A channel associated with a message store will enable replaying
 a message through :meth:`BaseChannel.replay`. The
 :class:`pypeman.plugins.remoteadmin.RemoteAdminPlugin` plugin provides
 a more hands-on access to it on a running pypeman project.
+
+Messages do not stay for ever when the factory is given a purge policy
+(see :class:`MessageStoreFactory`): :meth:`MessageStore.purge` deletes
+the old ones, and may keep a few of their store-related meta in the
+journal of the store (:class:`StoreJournal`).
 """
 
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import logging
 import os
 import re
+import shutil
 import time
 from abc import ABC
 from abc import abstractmethod
@@ -59,6 +66,7 @@ from dateutil import parser as dateutilparser
 from dateutil.relativedelta import relativedelta
 
 from pypeman.exceptions import PypemanConfigError
+from pypeman.message import DATE_FORMAT as MESSAGE_DATE_FORMAT
 from pypeman.message import Message
 
 
@@ -73,8 +81,8 @@ class MessageStoreFactory(ABC):
     Note for implementing classes: the constructor is expected to do
     precisely nothing, that is no new dir/file on fs or table in db...
 
-    The factory also holds the purge policy of its stores. A policy is
-    a dict with any of:
+    The factory also holds the purge policy of its stores, which
+    :meth:`MessageStore.purge` follows. A policy is a dict with any of:
         * `keep_messages`: how long a message stays in the store;
             a store without it is never purged;
         * `journal_keys`: names of the store-related meta that the
@@ -88,8 +96,8 @@ class MessageStoreFactory(ABC):
     :class:`dateutil.relativedelta.relativedelta`, and are not
     negative. A store is journaled when its policy has any journal key.
 
-    :param journal_path: (optional) Directory of the journals. Journal
-        keys cannot go without it.
+    :param journal_path: (optional) Directory of the journals, see
+        :class:`StoreJournal`. Journal keys cannot go without it.
     :param purge: (optional) Policy of every store.
     :param purge_by_store: (optional) Policy of specific stores, by
         `store_id`; the keys such a policy does not have are taken
@@ -124,7 +132,8 @@ class MessageStoreFactory(ABC):
             self._check_purge_policy(f"purge_by_store[{store_id!r}]", self.purge_policy(store_id))
 
     def _check_purge_policy(self, name: str, policy: dict[str, Any]):
-        """Refuse a purge policy that cannot be followed.
+        """Refuse a purge policy that :meth:`MessageStore.purge` could
+        not follow.
 
         :param name: What the error calls the policy.
         :param policy: Policy of a store, see :meth:`purge_policy`.
@@ -197,7 +206,14 @@ class MessageStoreFactory(ABC):
         :return: New or existing :class:`MessageStore` instance.
         """
         existing = self._stores.get(store_id)
-        return existing or self._stores.setdefault(store_id, self._new_store(store_id))
+        if existing:
+            return existing
+        store = self._stores[store_id] = self._new_store(store_id)
+        # private usage in friend class
+        store._purge_policy = self.purge_policy(store_id)
+        if self.journal_path is not None:
+            store.journal = StoreJournal(self.journal_path / store_id)
+        return store
 
     def list_store(self) -> list[str]:
         """List of instanciated stores' `store_id`.
@@ -231,6 +247,45 @@ class MessageStoreFactory(ABC):
         :return: Policy dict; empty when there is nothing to follow.
         """
         return {**self._purge, **self._purge_by_store.get(store_id, {})}
+
+    async def list_orphan_journals(self) -> list[str]:
+        """List the `store_id` of the journals that nothing accounts
+        for anymore: no store in the backing storage, no policy given
+        for it in `purge_by_store`.
+
+        No purge gets to such a journal, so it is never expired: how
+        long it had to be kept is not known. It is up to the caller to
+        report these.
+
+        :return: Sorted list.
+        """
+        if self.journal_path is None or not self.journal_path.is_dir():
+            return []
+        stores = await self.list_stores_on_disk()
+        return sorted(
+            child.name
+            for child in self.journal_path.iterdir()
+            if child.is_dir() and child.name not in stores and child.name not in self._purge_by_store
+        )
+
+    async def delete_orphan_journals(self, store_ids: list[str], dry_run: bool) -> dict[str, list[str]]:
+        """Delete, among the journals that :meth:`list_orphan_journals`
+        gives, the ones that are named. No other journal is touched,
+        whatever is named.
+
+        !CAUTION! this cannot be undone.
+
+        :param store_ids: The `store_id` of the journals to delete.
+        :param dry_run: When true nothing is deleted.
+        :return: The journals deleted (or that would be), by
+            `store_id`, each with its months as
+            :meth:`StoreJournal.delete` gives them.
+        """
+        return {
+            store_id: StoreJournal(self.journal_path / store_id).delete(dry_run)
+            for store_id in await self.list_orphan_journals()
+            if store_id in store_ids
+        }
 
     async def delete_store(self, store_id: str):
         """Delete the whole store and everything associated with it.
@@ -285,6 +340,7 @@ class MessageStore(ABC):
         * :meth:`total`
         * :meth:`get`
         * :meth:`search`
+        * :meth:`purge`
 
     A valid deriving class must at least provide implementation for:
         * :meth:`_store`
@@ -300,6 +356,8 @@ class MessageStore(ABC):
     It may also override:
         * :meth:`_start` -- default is no-op
         * :meth:`_stop` -- default is no-op
+        * :meth:`_clean_day` -- default is no-op
+        * :meth:`_clean_before` -- default is no-op
         * :meth:`_day_select` -- default is :meth:`_span_select`
         * :meth:`get_many` -- default might be inefficient
 
@@ -315,8 +373,23 @@ class MessageStore(ABC):
         message: Message
         state: Message.State_  # TODO: remove in favor of _['meta']['state']
 
+    class PurgeReport_(TypedDict):
+        """What :meth:`purge` did (with `dry_run`: what it would do)."""
+
+        before: date | None  # first day that is kept; None when nothing tells to purge the store
+        purged: dict[date, int]  # the days purged, each with the number of messages deleted
+        journaled: bool  # whether the purged messages have a line in the journal
+        journal_expired: list[str]  # the months the journal lost, as '<year>/<month>'
+        journal_deleted: list[str] | None  # the months of the journal that `force` deleted; None without that
+        errors: list[str]  # what went wrong: a message that was kept, a store that was not purged
+
     def __init__(self):
         self._active = False
+        # both come from the factory (so a store built without one is never purged)
+        self._purge_policy: dict[str, Any] = {}
+        # where `purge` keeps what the policy tells of the messages it deletes;
+        # None when the factory has no `journal_path`
+        self.journal: StoreJournal | None = None
 
     def __str__(self):
         """Short store identity for logs; subclasses add what they are backed by."""
@@ -332,6 +405,28 @@ class MessageStore(ABC):
         """(implementation) Called at teardown to finalize the store.
 
         This method is not marked as abstract and thus not required.
+        """
+
+    async def _clean_day(self, day: date):
+        """(implementation) Called by :meth:`purge` once every message
+        of a day is deleted, to drop what the store may still hold for
+        that day.
+
+        This method is not marked as abstract and thus not required.
+
+        :param day: A day :meth:`_span_days` gave.
+        """
+
+    async def _clean_before(self, before: date):
+        """(implementation) Called by :meth:`purge` once the messages
+        are deleted, to drop what the store may still hold for the
+        days before `before` that have no message: the ones
+        :meth:`_clean_day` was never called for (a purge that died,
+        messages deleted one by one).
+
+        This method is not marked as abstract and thus not required.
+
+        :param before: First day that is kept.
         """
 
     @abstractmethod
@@ -442,8 +537,8 @@ class MessageStore(ABC):
         that fall within the given time frame, sorted as with
         :meth:`_span_select`.
 
-        :meth:`search` walks the days that
-        :meth:`_span_days` gave with it. The time frame it gives
+        :meth:`search` and :meth:`purge` walk the days that
+        :meth:`_span_days` gave with it. The time frame they give
         holds nothing of another day: it goes from the midnight the
         day begins with to the next one, or from/to the bound that
         :meth:`_span_days` was given when the day is the first/last
@@ -948,6 +1043,292 @@ class MessageStore(ABC):
             grouped.setdefault(group(it), []).append(it)
         logger.debug("found %d message(s), in %d group(s)", len(filtered), len(grouped))
         return grouped
+
+    async def purge(
+        self, now: datetime | None = None, dry_run: bool = False, force: bool = False
+    ) -> PurgeReport_:
+        """Delete the messages that are older than the `keep_messages`
+        of the store's purge policy (see :class:`MessageStoreFactory`),
+        whatever their state.
+
+        Days go as a whole: the ones before the day of
+        `now - keep_messages`.
+
+        In a journaled store, a line for each message of a day is
+        written to the journal (see :class:`StoreJournal`) before the
+        messages of that day are deleted; no message is deserialized
+        for it. A message whose store-related meta cannot be read has
+        no line to give: it is kept and reported. Then the journal
+        loses the months that ended before the day of
+        `now - keep_journal`.
+
+        A store whose journal folder exists, while its purge policy
+        names no journal key (any more), is not purged, and this is
+        reported as an error. Purging it would delete messages without
+        writing them to the journal: a policy that lost its journal
+        keys by mistake would leave a hole in the journal that nobody
+        sees. To stop journaling a store on purpose, purge it with
+        `force`: its journal is deleted as a whole, then the store is
+        purged as any store that is not journaled. `force` changes
+        nothing for another store: one that is journaled, one that has
+        no journal.
+
+        !CAUTION! this cannot be undone.
+
+        :param now: (optional) Stand-in for the current time.
+        :param dry_run: When true nothing is written nor deleted; the
+            report is the one of the purge that did not happen.
+        :param force: When true, the journal that the policy does not
+            feed (any more) is deleted, and the store is purged.
+        :return: What was done.
+        """
+        policy = self._purge_policy
+        journal_keys = sorted(policy.get("journal_keys", ()))
+        presence_keys = sorted(policy.get("journal_presence_keys", ()))
+        report: MessageStore.PurgeReport_ = {
+            "before": None,
+            "purged": {},
+            "journaled": bool(journal_keys or presence_keys),
+            "journal_expired": [],
+            "journal_deleted": None,
+            "errors": [],
+        }
+        now = now or datetime.now()
+
+        unfed_journal = not report["journaled"] and self.journal is not None and self.journal.path.exists()
+        if unfed_journal and not force:
+            report["errors"].append(
+                f"not purged: it has a journal ({self.journal.path}) but no journal key in its purge policy"
+            )
+            return report
+        if unfed_journal:
+            logger.warning("deleting the journal of %r, dry run: %s", self, dry_run)
+            report["journal_deleted"] = self.journal.delete(dry_run)
+        if "keep_messages" not in policy:
+            return report
+        report["before"] = (now - policy["keep_messages"]).date()
+        logger.debug("purging %r of its messages before %s, dry run: %s", self, report["before"], dry_run)
+
+        # (as per contract, no span selection on an empty store)
+        if 0 != await self.total():
+            before_dt = datetime(report["before"].year, report["before"].month, report["before"].day)
+            for day in await self._span_days(None, before_dt):
+                day_start = datetime(day.year, day.month, day.day)
+                ids = await self._day_select(day, day_start, day_start + timedelta(days=1))
+                day_len = len(ids)
+
+                if report["journaled"]:
+                    lines: list[StoreJournal.Line_] = []
+                    for id in ids:
+                        # only what is cheap to get: the message itself is never read
+                        try:
+                            meta = await self._get_storemeta(id)
+                            # (what the file store makes of a meta file that a crash left empty)
+                            if not meta.get("state"):
+                                raise ValueError("no state in it")
+                        except (LookupError, ValueError) as exc:
+                            report["errors"].append(
+                                f"message {id} kept: its store meta cannot be read ({exc!r})"
+                            )
+                            continue
+                        journal_meta = {key: meta[key] for key in journal_keys if key in meta}
+                        for key in presence_keys:
+                            info = meta.get(key, [])
+                            values: list[Any] = info if isinstance(info, list) else [info]
+                            present = any(value not in ("", None) for value in values)
+                            journal_meta[key] = ["1"] if present else [""]
+                        timestamp = await self._id_timestamp(id)
+                        lines.append(
+                            {
+                                "id": id,
+                                "timestamp": timestamp.strftime(MESSAGE_DATE_FORMAT),
+                                "state": meta["state"],
+                                "meta": journal_meta,
+                            }
+                        )
+                    # from here on, only the messages that have their line are deleted
+                    ids = [line["id"] for line in lines]
+
+                    if lines and not dry_run:
+                        # the day may have a file already: a purge that died after writing it left
+                        # messages behind, which are here again. Each id has one line, the new one.
+                        by_id = {line["id"]: line for line in self.journal.read_day(day) + lines}
+                        self.journal.write_day(
+                            day,
+                            sorted(by_id.values(), key=lambda line: (line["timestamp"], line["id"])),
+                        )
+
+                if not dry_run:
+                    for id in ids:
+                        await self._delete(id)
+                        self._cached_total -= 1
+                    # with a message kept, the day is left as it is
+                    if len(ids) == day_len:
+                        await self._clean_day(day)
+                report["purged"][day] = len(ids)
+                logger.debug("purged %d message(s) of %s out of %d", len(ids), day, day_len)
+
+        if not dry_run:
+            await self._clean_before(report["before"])
+
+        if report["journaled"] and "keep_journal" in policy:
+            report["journal_expired"] = self.journal.expire((now - policy["keep_journal"]).date(), dry_run)
+        return report
+
+
+class StoreJournal:
+    """What is kept of the messages that :meth:`MessageStore.purge`
+    deleted from one store.
+
+    The journal of a store is a directory, away from the store, with
+    one file per day that had messages purged:
+    `<path>/<year>/<month>/<day>.jsonl.gz`. A file is a gzip-ed text of
+    one JSON object per line, one line per message, sorted by
+    timestamp; see :class:`Line_`.
+
+    Other tools read these files: the layout and the lines are a
+    public format.
+
+    Everything here is plain (blocking) file work.
+    """
+
+    class Line_(TypedDict):
+        """Data format of a line."""
+
+        id: str  # the id the message had in its store
+        timestamp: str  # as `Message.timestamp_str`
+        state: Message.State_  # the state the message was in
+        meta: dict[str, Any]  # the store-related meta, cut down to what the purge policy names
+
+    _DAY_FILE = re.compile(r"(?P<year>[0-9]{4})/(?P<month>[0-9]{2})/(?P<day>[0-9]{2})\.jsonl\.gz")
+
+    def __init__(self, path: Path):
+        self.path = path
+        # reminder: don't touch file system here!
+
+    def day_file(self, day: date) -> Path:
+        """Build the path of the file where the lines of a day are/would be.
+
+        :param day: Day of the timestamp of the messages.
+        :return: File path.
+        """
+        return self.path / f"{day.year:04}" / f"{day.month:02}" / f"{day.day:02}.jsonl.gz"
+
+    def days(self, start_dt: datetime | None, end_dt: datetime | None) -> list[date]:
+        """Gather the days that have a file and fall within the given
+        time frame (same one as for :meth:`MessageStore._span_days`).
+
+        :param start_dt: (optional) Inclusive lower bound, or None.
+        :param end_dt: (optional) Exclusive upper bound, or None.
+        :return: Sorted list, empty when there is no journal at all.
+        """
+        start_date = date.min if start_dt is None else start_dt.date()
+        # `end_dt` is excluded: when it is a midnight, the day it begins is not of the span
+        end_date = date.max if end_dt is None else (end_dt - timedelta.resolution).date()
+
+        days: list[date] = []
+        for file in self.path.glob("*/*/*"):
+            res = StoreJournal._DAY_FILE.fullmatch(file.relative_to(self.path).as_posix())
+            if not res:
+                continue
+            day = date(int(res["year"]), int(res["month"]), int(res["day"]))
+            if start_date <= day <= end_date:
+                days.append(day)
+        return sorted(days)
+
+    def read_day(self, day: date) -> list[Line_]:
+        """Retrieve the lines of a day.
+
+        :param day: Day of the timestamp of the messages.
+        :return: The lines as they are in the file, none without a file.
+        """
+        file = self.day_file(day)
+        if not file.exists():
+            return []
+        with gzip.open(file, "rt", encoding="utf-8") as f:
+            return [json.loads(line) for line in f]
+
+    def write_day(self, day: date, lines: list[Line_]):
+        """Write the file of a day, in place of the one there may be.
+
+        The file is written aside then renamed, so that whoever reads
+        it gets a whole file, the former one or this one. It is on
+        disk, under its name, when this returns.
+
+        :param day: Day of the timestamp of the messages.
+        :param lines: Every line of the day, sorted.
+        """
+        file = self.day_file(day)
+        # the directories that are to be created, from the one of the file up
+        new_dirs: list[Path] = []
+        parent = file.parent
+        while not parent.exists():
+            new_dirs.append(parent)
+            parent = parent.parent
+        file.parent.mkdir(parents=True, exist_ok=True)
+
+        # (a name of its own: another purge may be writing the file of the same day)
+        tmp_file = file.with_name(f"{file.name}.{os.getpid()}.tmp")
+        with tmp_file.open("wb") as raw:
+            with gzip.open(raw, "wt", encoding="utf-8") as f:
+                for line in lines:
+                    f.write(json.dumps(line) + "\n")
+            # on disk before it takes its name: the messages it tells of are deleted right after
+            raw.flush()
+            os.fsync(raw.fileno())
+        os.replace(tmp_file, file)
+
+        # a name is on disk once its directory is: the one of the file,
+        # and the one of each directory that was created
+        for directory in (file.parent, *(new_dir.parent for new_dir in new_dirs)):
+            fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    def expire(self, before: date, dry_run: bool) -> list[str]:
+        """Delete the months that ended before a day, then the years
+        left empty.
+
+        The age of a month is the one its path tells, whenever its
+        files were written.
+
+        :param before: First day that is kept: a month goes when its
+            last day is before it.
+        :param dry_run: When true nothing is deleted.
+        :return: The months deleted (or that would be), as
+            `'<year>/<month>'`, sorted.
+        """
+        expired: list[str] = []
+        for month_dir in sorted(self.path.glob("[0-9][0-9][0-9][0-9]/[0-9][0-9]")):
+            year_dir = month_dir.parent
+            # its last day is before `before` when the month after it has begun by then
+            next_month = date(int(year_dir.name), int(month_dir.name), 1) + relativedelta(months=1)
+            if before < next_month:
+                continue
+            expired.append(f"{year_dir.name}/{month_dir.name}")
+            if dry_run:
+                continue
+            shutil.rmtree(month_dir)
+            if next(year_dir.iterdir(), None) is None:
+                year_dir.rmdir()
+        return expired
+
+    def delete(self, dry_run: bool) -> list[str]:
+        """Delete the journal as a whole, its directory included.
+
+        !CAUTION! this cannot be undone.
+
+        :param dry_run: When true nothing is deleted.
+        :return: The months deleted (or that would be), as
+            :meth:`expire` gives them.
+        """
+        # (every month ended before the last day there is)
+        months = self.expire(date.max, dry_run)
+        if not dry_run:
+            shutil.rmtree(self.path)
+        return months
 
 
 class _MsgFilt:
@@ -1464,6 +1845,43 @@ class FileMessageStore(MessageStore):
         msg_path = self._id2file(id)
         msg_path.unlink(missing_ok=True)
         msg_path.with_suffix(".meta").unlink(missing_ok=True)
+
+    async def _clean_day(self, day: date):
+        day_dir = self._dt2dir(day)
+        # (what is left in there is no message: a meta that lost its message file...)
+        shutil.rmtree(day_dir)
+        # then the month, then the year, as long as they are left empty
+        for parent in day_dir.parents[:2]:
+            if next(parent.iterdir(), None) is not None:
+                break
+            parent.rmdir()
+
+    async def _clean_before(self, before: date):
+        first_kept = (before.year, before.month, before.day)
+
+        # the days that hold no message (a meta that lost its message file is none):
+        # `_span_days` does not go back to them, they are older than the first message
+        for day_dir in self.base_path.glob("[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9]"):
+            year, month, day = (int(part) for part in day_dir.parts[-3:])
+            if not day_dir.is_dir() or first_kept <= (year, month, day):
+                continue
+            if any(FileMessageStore._PARSE_ID.match(file.name) for file in day_dir.iterdir()):
+                continue
+            shutil.rmtree(day_dir)
+
+        # then the months and the years that are empty, whatever emptied them. One that
+        # begins on a day that is kept is left alone: a message may be about to be stored in it.
+        for month_dir in self.base_path.glob("[0-9][0-9][0-9][0-9]/[0-9][0-9]"):
+            year, month = (int(part) for part in month_dir.parts[-2:])
+            if not month_dir.is_dir() or first_kept <= (year, month, 1):
+                continue
+            if next(month_dir.iterdir(), None) is None:
+                month_dir.rmdir()
+        for year_dir in self.base_path.glob("[0-9][0-9][0-9][0-9]"):
+            if not year_dir.is_dir() or first_kept <= (int(year_dir.name), 1, 1):
+                continue
+            if next(year_dir.iterdir(), None) is None:
+                year_dir.rmdir()
 
     async def _total(self) -> int:
         if not self.base_path.exists():

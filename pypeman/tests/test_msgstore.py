@@ -1,6 +1,10 @@
 
+import gzip
+import json
+import os
 import shutil
 from contextlib import ExitStack
+from datetime import date
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
@@ -1026,6 +1030,12 @@ async def test_get_message_metas_skips_corrupt_meta():
         assert [m["state"] for m in metas] == [Message.PENDING]
 
 
+# the purge tests below run on every store class: what a purge does is
+# the same for all of them, each one with its own primitives
+
+# `_store_days` begins on the 26th of February 2001: with 2 days kept, a
+# purge at `_PURGE_NOW` takes the 26th and the 27th, and leaves the 28th
+_PURGE_NOW = datetime(2001, 3, 2, 12)
 _PURGE_KEEP = timedelta(days=2)
 
 
@@ -1034,9 +1044,948 @@ def _with_purge(factory: MessageStoreFactory, **kwargs: Any) -> MessageStoreFact
     return getattr(factory, "_re_init_new_tg__testtest")(**kwargs)
 
 
+async def _stored_ids(store: MessageStore) -> list[str]:
+    ":return: The ids of what the store really holds, in time order; no message is read."
+    # (as per contract, no span selection on an empty store)
+    return await store._span_select(None, None) if await store._total() else []
+
+
+def _journal_lines(day_file: Path) -> list[dict[str, Any]]:
+    ":return: The lines of a journal file, read the way anybody would."
+    with gzip.open(day_file, "rt") as f:
+        return [json.loads(line) for line in f]
+
+
 def _tree(path: Path) -> list[str]:
     ":return: Everything under a folder."
     return sorted(child.relative_to(path).as_posix() for child in path.rglob("*"))
+
+
+@pytest.mark.parametrize(
+    "keep_messages, now",
+    [
+        (timedelta(days=2), datetime(2001, 3, 2, 12)),
+        (relativedelta(months=1), datetime(2001, 3, 28, 12)),
+    ],
+)
+async def test_purge_whole_days(factory: MessageStoreFactory, keep_messages: Any, now: datetime):
+    """Days go as a whole, the ones before the day of `now - keep_messages`,
+    whatever the state of their messages.
+    """
+    factory = _with_purge(factory, purge={"keep_messages": keep_messages})
+    store = factory.get_store("a")
+    await store.start()
+
+    # 26, 27 and 28 of February, 1 of March
+    ids = await _store_days(store, ["abc", "de", "fg", "h"])
+    # the last instant that goes, the first one that stays
+    for timestamp in (datetime(2001, 2, 27, 23, 59, 59, 999999), datetime(2001, 2, 28)):
+        msg = Message()
+        msg.timestamp = timestamp
+        ids.append(await store.store(msg))
+    last_gone, first_kept = ids[8:]
+    for id, state in zip(ids, (Message.PROCESSED, Message.ERROR, Message.REJECTED, Message.WAIT_RETRY)):
+        await store.change_message_state(id, state)
+
+    report = await store.purge(now=now)
+
+    assert report == {
+        "before": date(2001, 2, 28),
+        "purged": {date(2001, 2, 26): 3, date(2001, 2, 27): 3},
+        "journaled": False,
+        "journal_expired": [],
+        "journal_deleted": None,
+        "errors": [],
+    }
+    assert await _stored_ids(store) == [first_kept, *ids[5:8]]
+    assert await store.total() == 4
+    for id in (*ids[:5], last_gone):
+        with pytest.raises(LookupError):
+            await store.get(id)
+    # what is left is as it was
+    assert await _search_ids(store) == [first_kept, *ids[5:8]]
+
+    # nothing more to purge
+    assert (await store.purge(now=now))["purged"] == {}
+    assert await store.total() == 4
+
+
+async def test_purge_needs_keep_messages(factory: MessageStoreFactory):
+    "A store is purged as soon as its policy has `keep_messages`, and not before."
+    factory = _with_purge(factory, purge_by_store={"own": {"keep_messages": _PURGE_KEEP}})
+    assert factory.purge_policy("own") == {"keep_messages": _PURGE_KEEP}
+    assert factory.purge_policy("other") == {}
+
+    own = factory.get_store("own")
+    other = factory.get_store("other")
+    await own.start()
+    await other.start()
+    own_ids = await _store_days(own, ["a", "b", "c"])
+    other_ids = await _store_days(other, ["a", "b", "c"])
+
+    assert (await own.purge(now=_PURGE_NOW))["purged"] == {date(2001, 2, 26): 1, date(2001, 2, 27): 1}
+    assert await _stored_ids(own) == own_ids[2:]
+
+    assert await other.purge(now=_PURGE_NOW) == {
+        "before": None,
+        "purged": {},
+        "journaled": False,
+        "journal_expired": [],
+        "journal_deleted": None,
+        "errors": [],
+    }
+    assert await _stored_ids(other) == other_ids
+
+
+async def test_purge_store_policy_over_default(factory: MessageStoreFactory):
+    "The policy of a store goes over the default one, key by key."
+    factory = _with_purge(
+        factory,
+        purge={"keep_messages": _PURGE_KEEP, "keep_journal": timedelta(days=9)},
+        purge_by_store={"long": {"keep_messages": relativedelta(years=1)}},
+    )
+    assert factory.purge_policy("long") == {
+        "keep_messages": relativedelta(years=1),
+        "keep_journal": timedelta(days=9),
+    }
+    assert factory.purge_policy("other") == {"keep_messages": _PURGE_KEEP, "keep_journal": timedelta(days=9)}
+
+    long = factory.get_store("long")
+    other = factory.get_store("other")
+    await long.start()
+    await other.start()
+    long_ids = await _store_days(long, ["a", "b", "c"])
+    other_ids = await _store_days(other, ["a", "b", "c"])
+
+    long_report = await long.purge(now=_PURGE_NOW)
+    assert long_report["before"] == date(2000, 3, 2)
+    assert long_report["purged"] == {}
+    assert await _stored_ids(long) == long_ids
+
+    assert (await other.purge(now=_PURGE_NOW))["purged"] == {date(2001, 2, 26): 1, date(2001, 2, 27): 1}
+    assert await _stored_ids(other) == other_ids[2:]
+
+
+@pytest.mark.parametrize("factory", TESTED_PERSISTENT_STORE_FACTORIES, indirect=True, ids=lambda p: p[0])
+async def test_purge_persistence(factory: MessageStoreFactory):
+    "Purge, shutdown, reboot: what was purged is gone for good."
+    factory = _with_purge(factory, purge={"keep_messages": _PURGE_KEEP})
+    store = factory.get_store("a")
+    await store.start()
+    ids = await _store_days(store, ["ab", "c", "d"])
+
+    await store.purge(now=_PURGE_NOW)
+    await store.stop()
+    del store
+
+    factory = _with_purge(factory)
+    store = factory.get_store("a")
+    await store.start()
+
+    assert await store.total() == 1
+    assert await _search_ids(store) == ids[3:]
+
+
+async def test_purge_null_store():
+    "A null store has nothing to purge, and says so."
+    factory = msgstore.NullMessageStoreFactory(purge={"keep_messages": timedelta(0)})
+    store = factory.get_store("a")
+    await store.start()
+    await store.store(Message())
+
+    report = await store.purge(now=_PURGE_NOW)
+
+    assert report["before"] == date(2001, 3, 2)
+    assert report["purged"] == {}
+    assert report["errors"] == []
+
+
+async def test_purge_journal(factory: MessageStoreFactory, tmp_path: Path):
+    """A journaled store leaves one line per purged message in the file
+    of its day: the id, the timestamp, the state as it was, and of the
+    store meta only what the policy names, some of it as mere presence.
+    """
+    factory = _with_purge(
+        factory,
+        journal_path=tmp_path,
+        purge={"keep_messages": _PURGE_KEEP},
+        purge_by_store={
+            "a": {"journal_keys": ["finess", "category"], "journal_presence_keys": ["ins", "ipp"]},
+        },
+    )
+    store = factory.get_store("a")
+    plain = factory.get_store("plain")
+    await store.start()
+    await plain.start()
+
+    # 26, 27 and 28 of February
+    ids = await _store_days(store, ["abc", "d", "e"])
+    await _store_days(plain, ["a"])
+    await store.update_message_meta_infos(
+        ids[0],
+        {
+            "state": Message.PROCESSED,
+            "finess": ["0123"],
+            "category": ["cr", "letter"],
+            "ins": ["1234567890"],
+            "unnamed": ["not for the journal"],
+        },
+    )
+    # (`ipp`: the second value is the one that is not empty)
+    await store.update_message_meta_infos(
+        ids[1], {"state": Message.ERROR, "finess": ["0456"], "ins": [""], "ipp": ["", "77"]}
+    )
+    # (values that did not go through `BaseNode.store_meta`: not in a list)
+    await store.update_message_meta_infos(ids[2], {"category": "cr", "ins": "1234567890", "ipp": ""})
+    await store.change_message_state(ids[3], Message.REJECTED)
+    timestamps = [entry["message"].timestamp_str() for entry in await store.get_many(ids)]
+    assert timestamps[0] == "2001-02-26T08:00:00.000000Z"
+
+    report = await store.purge(now=_PURGE_NOW)
+
+    assert report == {
+        "before": date(2001, 2, 28),
+        "purged": {date(2001, 2, 26): 3, date(2001, 2, 27): 1},
+        "journaled": True,
+        "journal_expired": [],
+        "journal_deleted": None,
+        "errors": [],
+    }
+    assert await _stored_ids(store) == ids[4:]
+    assert await store.total() == 1
+
+    # one file per purged day and nothing else, no temporary file either
+    assert _tree(tmp_path) == ["a", "a/2001", "a/2001/02", "a/2001/02/26.jsonl.gz", "a/2001/02/27.jsonl.gz"]
+    lines = _journal_lines(tmp_path / "a/2001/02/26.jsonl.gz")
+    assert lines == [
+        {
+            "id": ids[0],
+            "timestamp": timestamps[0],
+            "state": Message.PROCESSED,
+            "meta": {"finess": ["0123"], "category": ["cr", "letter"], "ins": ["1"], "ipp": [""]},
+        },
+        {
+            "id": ids[1],
+            "timestamp": timestamps[1],
+            "state": Message.ERROR,
+            "meta": {"finess": ["0456"], "ins": [""], "ipp": ["1"]},
+        },
+        {
+            "id": ids[2],
+            "timestamp": timestamps[2],
+            "state": Message.PENDING,
+            "meta": {"category": "cr", "ins": ["1"], "ipp": [""]},
+        },
+    ]
+    assert [list(line) for line in lines] == [["id", "timestamp", "state", "meta"]] * 3
+    assert _journal_lines(tmp_path / "a/2001/02/27.jsonl.gz") == [
+        {
+            "id": ids[3],
+            "timestamp": timestamps[3],
+            "state": Message.REJECTED,
+            "meta": {"ins": [""], "ipp": [""]},
+        },
+    ]
+
+    # the journal of the store gives the same: its days, the lines of a day
+    journal = store.journal
+    assert journal is not None
+    assert journal.path == tmp_path / "a"
+    assert journal.day_file(date(2001, 2, 26)) == tmp_path / "a/2001/02/26.jsonl.gz"
+    assert journal.days(None, None) == [date(2001, 2, 26), date(2001, 2, 27)]
+    assert journal.days(datetime(2001, 2, 27), None) == [date(2001, 2, 27)]
+    assert journal.days(None, datetime(2001, 2, 27)) == [date(2001, 2, 26)]
+    assert journal.days(datetime(2001, 2, 26, 23), datetime(2001, 2, 27, 0, 0, 1)) == [
+        date(2001, 2, 26),
+        date(2001, 2, 27),
+    ]
+    assert journal.days(datetime(2001, 2, 28), None) == []
+    assert journal.read_day(date(2001, 2, 26)) == lines
+    assert journal.read_day(date(2001, 2, 28)) == []
+
+
+async def test_purge_loads_no_message(
+    factory: MessageStoreFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    "A journal line is made of the store meta and of the id: no message is read, let alone its payload."
+    factory = _with_purge(
+        factory,
+        journal_path=tmp_path,
+        purge={"keep_messages": _PURGE_KEEP, "journal_keys": ["finess"]},
+    )
+    store = factory.get_store("a")
+    await store.start()
+    ids = await _store_days(store, ["abc", "d", "e"])
+
+    def no_message(*args: Any, **kwargs: Any):
+        raise AssertionError("a message was read")
+
+    for name in ("_get_message", "get", "get_many"):
+        monkeypatch.setattr(store, name, no_message)
+
+    # the files the store itself opens (the file store has one per message, and one per meta)
+    opened: list[Path] = []
+    path_open = Path.open
+
+    def spy_open(path: Path, *args: Any, **kwargs: Any):
+        if tmp_path not in path.parents:
+            opened.append(path)
+        return path_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", spy_open)
+
+    report = await store.purge(now=_PURGE_NOW)
+
+    assert report["purged"] == {date(2001, 2, 26): 3, date(2001, 2, 27): 1}
+    assert report["errors"] == []
+    assert [path.suffix for path in opened if path.suffix != ".meta"] == []
+    assert [line["id"] for line in _journal_lines(tmp_path / "a/2001/02/26.jsonl.gz")] == ids[:3]
+    assert await _stored_ids(store) == ids[4:]
+
+
+async def test_purge_journal_after_crash(
+    factory: MessageStoreFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The file of a day is written before the first message of that day
+    is deleted, and a purge that finds the file completes it: a purge
+    that died half way loses no line and leaves none twice.
+    """
+    factory = _with_purge(
+        factory,
+        journal_path=tmp_path,
+        purge={"keep_messages": _PURGE_KEEP, "journal_keys": ["finess"]},
+    )
+    store = factory.get_store("a")
+    await store.start()
+    ids = await _store_days(store, ["abc"])
+    day_file = tmp_path / "a/2001/02/26.jsonl.gz"
+
+    # the purge dies when it gets to the second message
+    delete = store._delete
+    deleted: list[str] = []
+
+    async def crashing_delete(id: str):
+        if deleted:
+            raise RuntimeError("crash")
+        deleted.append(id)
+        await delete(id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_delete", crashing_delete)
+        with pytest.raises(RuntimeError):
+            await store.purge(now=_PURGE_NOW)
+
+    assert deleted == ids[:1]
+    assert [line["id"] for line in _journal_lines(day_file)] == ids
+    assert await _stored_ids(store) == ids[1:]
+    assert await store.total() == 2
+
+    # a message still in the store is journaled as the store has it now
+    await store.update_message_meta_infos(ids[2], {"state": Message.ERROR, "finess": ["0123"]})
+
+    # the next purge dies sooner, when the new file of the day is about to
+    # take the place of the former one: that one is still there, whole
+    # (and the new one was on disk already: what comes after the renaming is the deletion)
+    os_fsync = os.fsync
+    synced: list[int] = []
+
+    def spy_fsync(fd: int):
+        synced.append(fd)
+        os_fsync(fd)
+
+    def crashing_replace(src: Path, dst: Path):
+        assert synced
+        raise RuntimeError("crash")
+
+    former = day_file.read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", spy_fsync)
+        patch.setattr(os, "replace", crashing_replace)
+        with pytest.raises(RuntimeError):
+            await store.purge(now=_PURGE_NOW)
+
+    assert day_file.read_bytes() == former
+    assert await _stored_ids(store) == ids[1:]
+    # (what it was writing is no day of the journal, and is its own: no other process writes there)
+    assert _tree(tmp_path / "a/2001/02") == ["26.jsonl.gz", f"26.jsonl.gz.{os.getpid()}.tmp"]
+    assert store.journal.days(None, None) == [date(2001, 2, 26)]
+
+    report = await store.purge(now=_PURGE_NOW)
+
+    assert report["purged"] == {date(2001, 2, 26): 2}
+    assert _journal_lines(day_file) == [
+        {"id": ids[0], "timestamp": "2001-02-26T08:00:00.000000Z", "state": Message.PENDING, "meta": {}},
+        {"id": ids[1], "timestamp": "2001-02-26T09:00:00.000000Z", "state": Message.PENDING, "meta": {}},
+        {
+            "id": ids[2],
+            "timestamp": "2001-02-26T10:00:00.000000Z",
+            "state": Message.ERROR,
+            "meta": {"finess": ["0123"]},
+        },
+    ]
+    assert _tree(tmp_path / "a/2001/02") == ["26.jsonl.gz"]
+    assert await _stored_ids(store) == []
+    assert await store.total() == 0
+
+
+async def test_purge_journal_file_is_on_disk_first(
+    factory: MessageStoreFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Before the first message of a day is deleted, the file of that day
+    is on disk under its name: the file is synced, renamed, then its
+    directory is synced, and so is the parent of each directory that had
+    to be created.
+    """
+    journal_path = tmp_path / "journal"
+    factory = _with_purge(
+        factory,
+        journal_path=journal_path,
+        purge={"keep_messages": _PURGE_KEEP, "journal_keys": ["finess"]},
+    )
+    store = factory.get_store("a")
+    await store.start()
+    # 26, 27 and 28 of February
+    ids = await _store_days(store, ["a", "b", "c"])
+
+    def inode(file: Path | int) -> tuple[int, int]:
+        "what tells a file or a directory, whatever its name is at the time"
+        stat = os.stat(file)
+        return stat.st_dev, stat.st_ino
+
+    events: list[tuple[str, Any]] = []
+    os_fsync = os.fsync
+    os_replace = os.replace
+    delete = store._delete
+
+    def spy_fsync(fd: int):
+        events.append(("fsync", inode(fd)))
+        os_fsync(fd)
+
+    def spy_replace(src: Path, dst: Path):
+        events.append(("replace", dst))
+        os_replace(src, dst)
+
+    async def spy_delete(id: str):
+        events.append(("delete", id))
+        await delete(id)
+
+    monkeypatch.setattr(os, "fsync", spy_fsync)
+    monkeypatch.setattr(os, "replace", spy_replace)
+    monkeypatch.setattr(store, "_delete", spy_delete)
+
+    report = await store.purge(now=_PURGE_NOW)
+
+    assert report["purged"] == {date(2001, 2, 26): 1, date(2001, 2, 27): 1}
+    month_dir = journal_path / "a/2001/02"
+    assert events == [
+        ("fsync", inode(month_dir / "26.jsonl.gz")),
+        ("replace", month_dir / "26.jsonl.gz"),
+        # every directory of the journal is new, down from the one that was given for it
+        ("fsync", inode(month_dir)),
+        ("fsync", inode(journal_path / "a/2001")),
+        ("fsync", inode(journal_path / "a")),
+        ("fsync", inode(journal_path)),
+        ("fsync", inode(tmp_path)),
+        ("delete", ids[0]),
+        # the next day: its directory was there
+        ("fsync", inode(month_dir / "27.jsonl.gz")),
+        ("replace", month_dir / "27.jsonl.gz"),
+        ("fsync", inode(month_dir)),
+        ("delete", ids[1]),
+    ]
+
+
+async def test_purge_keeps_message_without_readable_meta(
+    factory: MessageStoreFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A message of a journaled store that has no line to give, its meta
+    being lost or unreadable, stays in the store and is reported; in a
+    store that is not journaled it goes with the others.
+    """
+    factory = _with_purge(
+        factory,
+        journal_path=tmp_path,
+        purge={"keep_messages": _PURGE_KEEP},
+        purge_by_store={"journaled": {"journal_keys": ["finess"]}},
+    )
+    journaled = factory.get_store("journaled")
+    plain = factory.get_store("plain")
+    await journaled.start()
+    await plain.start()
+    # 26, 27 and 28 of February
+    ids = await _store_days(journaled, ["abc", "d", "e"])
+    plain_ids = await _store_days(plain, ["abc", "d", "e"])
+
+    get_storemeta = journaled._get_storemeta
+
+    async def lossy_get_storemeta(id: str):
+        if id == ids[1]:
+            raise LookupError("lost")
+        if id == ids[3]:
+            raise ValueError("garbage")
+        return await get_storemeta(id)
+
+    async def no_storemeta(id: str):
+        raise LookupError("lost")
+
+    monkeypatch.setattr(journaled, "_get_storemeta", lossy_get_storemeta)
+    monkeypatch.setattr(plain, "_get_storemeta", no_storemeta)
+
+    report = await journaled.purge(now=_PURGE_NOW)
+
+    assert report["purged"] == {date(2001, 2, 26): 2, date(2001, 2, 27): 0}
+    assert len(report["errors"]) == 2
+    assert ids[1] in report["errors"][0] and "lost" in report["errors"][0]
+    assert ids[3] in report["errors"][1] and "garbage" in report["errors"][1]
+    assert await _stored_ids(journaled) == [ids[1], ids[3], ids[4]]
+    assert await journaled.total() == 3
+    # the others of the day have their line; a day that gave no line has no file
+    assert _tree(tmp_path / "journaled") == ["2001", "2001/02", "2001/02/26.jsonl.gz"]
+    lines = _journal_lines(tmp_path / "journaled/2001/02/26.jsonl.gz")
+    assert [line["id"] for line in lines] == [ids[0], ids[2]]
+
+    report = await plain.purge(now=_PURGE_NOW)
+
+    assert report["purged"] == {date(2001, 2, 26): 3, date(2001, 2, 27): 1}
+    assert report["errors"] == []
+    assert await _stored_ids(plain) == plain_ids[4:]
+
+
+async def test_purge_file_store_folders(tmp_path: Path):
+    """The file store loses the folder of a day once every message of
+    that day is purged, with whatever else was in it, then the month and
+    the year left empty. A day that keeps a message stays as it is.
+    """
+    factory = msgstore.FileMessageStoreFactory(
+        tmp_path / "store",
+        journal_path=tmp_path / "journal",
+        purge={"keep_messages": _PURGE_KEEP, "journal_keys": ["finess"]},
+    )
+    store = factory.get_store("a")
+    await store.start()
+
+    ids: list[str] = []
+    for timestamp in (
+        datetime(2000, 12, 30, 8),
+        datetime(2001, 1, 15, 8),
+        datetime(2001, 2, 26, 8),
+        datetime(2001, 2, 26, 9),
+        datetime(2001, 2, 26, 10),
+        datetime(2001, 2, 27, 8),
+        datetime(2001, 2, 28, 8),
+    ):
+        msg = Message()
+        msg.timestamp = timestamp
+        ids.append(await store.store(msg))
+    # a meta that lost its message: no listing gives it
+    (tmp_path / "store/a/2000/12/30/20001230_090000000000_cafe.meta").write_text('{"state": "pending"}')
+    # messages that lost their meta (a crash while it was written: cut short, or left empty)
+    store._id2file(ids[3]).with_suffix(".meta").write_text('{"state": "pen')
+    store._id2file(ids[4]).with_suffix(".meta").write_text("")
+
+    report = await store.purge(now=_PURGE_NOW)
+
+    assert report["purged"] == {
+        date(2000, 12, 30): 1,
+        date(2001, 1, 15): 1,
+        date(2001, 2, 26): 1,
+        date(2001, 2, 27): 1,
+    }
+    assert len(report["errors"]) == 2
+    assert ids[3] in report["errors"][0] and ids[4] in report["errors"][1]
+    assert _tree(tmp_path / "store/a") == [
+        "2001",
+        "2001/02",
+        "2001/02/26",
+        f"2001/02/26/{ids[3]}",
+        f"2001/02/26/{ids[3]}.meta",
+        f"2001/02/26/{ids[4]}",
+        f"2001/02/26/{ids[4]}.meta",
+        "2001/02/28",
+        f"2001/02/28/{ids[6]}",
+        f"2001/02/28/{ids[6]}.meta",
+    ]
+    assert await store.total() == 3
+    assert [line["id"] for line in _journal_lines(tmp_path / "journal/a/2001/02/26.jsonl.gz")] == [ids[2]]
+
+
+async def test_purge_file_store_folders_without_message(tmp_path: Path):
+    """Before the first day it keeps, a purge of the file store leaves no
+    folder that holds no message: the day folders that a purge which
+    died, or anything else, left behind, and the months and years that
+    are empty. From that day on, it touches nothing.
+    """
+    factory = msgstore.FileMessageStoreFactory(tmp_path, purge={"keep_messages": _PURGE_KEEP})
+    store = factory.get_store("a")
+    emptied = factory.get_store("emptied")
+    await store.start()
+    await emptied.start()
+
+    # the 28th of February: the first day that a purge at `_PURGE_NOW` keeps
+    (kept_id,) = await _store_days(store, ["", "", "a"])
+    for folder in (
+        "1998",  # a year left empty
+        "1999/05",  # a month left empty, alone in its year
+        "2001/01/15",  # a day left empty
+        "2001/02/26",  # a day that only holds a meta that lost its message
+        "2001/03/01",  # the same ones, too recent to be looked at
+        "2001/04",
+        "2002",
+    ):
+        (tmp_path / "a" / folder).mkdir(parents=True)
+    (tmp_path / "a/2001/02/26/20010226_090000000000_cafe.meta").write_text('{"state": "pending"}')
+    # a store that has no message at all
+    (tmp_path / "emptied/2000/12/30").mkdir(parents=True)
+    kept = [
+        "2001",
+        "2001/02",
+        "2001/02/28",
+        f"2001/02/28/{kept_id}",
+        f"2001/02/28/{kept_id}.meta",
+        "2001/03",
+        "2001/03/01",
+        "2001/04",
+        "2002",
+    ]
+
+    # (a dry run tells the same, and leaves everything)
+    before = _tree(tmp_path)
+    assert (await store.purge(now=_PURGE_NOW, dry_run=True))["purged"] == {}
+    assert (await emptied.purge(now=_PURGE_NOW, dry_run=True))["purged"] == {}
+    assert _tree(tmp_path) == before
+
+    report = await store.purge(now=_PURGE_NOW)
+
+    assert report["before"] == date(2001, 2, 28)
+    assert report["purged"] == {}
+    assert report["errors"] == []
+    assert _tree(tmp_path / "a") == kept
+    assert await store.total() == 1
+
+    report = await emptied.purge(now=_PURGE_NOW)
+
+    assert report["purged"] == {}
+    assert _tree(tmp_path / "emptied") == []
+
+    # later, the first day kept is the 1st of April: what is left then begins with that day
+    report = await store.purge(now=datetime(2001, 4, 3, 12))
+
+    assert report["before"] == date(2001, 4, 1)
+    # (the empty day is now one that comes after the first message: it is told, as a day without any)
+    assert report["purged"] == {date(2001, 2, 28): 1, date(2001, 3, 1): 0}
+    assert _tree(tmp_path / "a") == ["2001", "2001/04", "2002"]
+
+
+async def test_purge_file_store_day_from_elsewhere(tmp_path: Path):
+    """A day folder that came after the last message the file store
+    knows of is purged as the others: its messages have their line in
+    the journal before they go.
+    """
+    factory = msgstore.FileMessageStoreFactory(
+        tmp_path / "store",
+        journal_path=tmp_path / "journal",
+        purge={"keep_messages": _PURGE_KEEP, "journal_keys": ["finess"]},
+    )
+    store = factory.get_store("a")
+    await store.start()
+    # the 26th of February
+    ids = await _store_days(store, ["a"])
+
+    # another process: a message of the 27th
+    elsewhere = msgstore.FileMessageStoreFactory(tmp_path / "store").get_store("a")
+    await elsewhere.start()
+    msg = Message()
+    msg.timestamp = datetime(2001, 2, 27, 8)
+    late_id = await elsewhere.store(msg)
+
+    report = await store.purge(now=_PURGE_NOW)
+
+    assert report["purged"] == {date(2001, 2, 26): 1, date(2001, 2, 27): 1}
+    assert report["errors"] == []
+    assert [line["id"] for line in _journal_lines(tmp_path / "journal/a/2001/02/26.jsonl.gz")] == ids
+    assert [line["id"] for line in _journal_lines(tmp_path / "journal/a/2001/02/27.jsonl.gz")] == [late_id]
+    assert _tree(tmp_path / "store/a") == []
+
+
+async def test_purge_expires_journal_months(factory: MessageStoreFactory, tmp_path: Path):
+    """With `keep_journal`, the journal loses whole months: the ones that
+    end before the day of `now - keep_journal`, by the date their path
+    tells (every file here is of today); a year left empty goes too.
+    """
+    factory = _with_purge(
+        factory,
+        journal_path=tmp_path,
+        purge={"keep_messages": timedelta(0), "journal_keys": ["finess"]},
+        purge_by_store={"a": {"keep_journal": timedelta(days=30)}},
+    )
+    store = factory.get_store("a")
+    forever = factory.get_store("forever")
+    await store.start()
+    await forever.start()
+    for timestamp in (
+        datetime(2000, 11, 30),
+        datetime(2000, 12, 31),
+        datetime(2001, 1, 31),
+        datetime(2001, 2, 1),
+    ):
+        for a_store in (store, forever):
+            msg = Message()
+            msg.timestamp = timestamp
+            await a_store.store(msg)
+
+    # journal kept from the 31st of January on: December ends before, January does not
+    report = await store.purge(now=datetime(2001, 3, 2, 12))
+
+    assert sum(report["purged"].values()) == 4
+    assert report["journal_expired"] == ["2000/11", "2000/12"]
+    assert _tree(tmp_path / "a") == [
+        "2001",
+        "2001/01",
+        "2001/01/31.jsonl.gz",
+        "2001/02",
+        "2001/02/01.jsonl.gz",
+    ]
+
+    # from the 1st of February on: January ends the day before; the store has nothing left to purge
+    report = await store.purge(now=datetime(2001, 3, 3, 12))
+
+    assert report["purged"] == {}
+    assert report["journal_expired"] == ["2001/01"]
+    assert _tree(tmp_path / "a") == ["2001", "2001/02", "2001/02/01.jsonl.gz"]
+
+    # without `keep_journal`, nothing ever goes
+    report = await forever.purge(now=datetime(2030, 1, 1))
+
+    assert sum(report["purged"].values()) == 4
+    assert report["journal_expired"] == []
+    assert _tree(tmp_path / "forever") == [
+        "2000",
+        "2000/11",
+        "2000/11/30.jsonl.gz",
+        "2000/12",
+        "2000/12/31.jsonl.gz",
+        "2001",
+        "2001/01",
+        "2001/01/31.jsonl.gz",
+        "2001/02",
+        "2001/02/01.jsonl.gz",
+    ]
+
+
+async def test_purge_dry_run(factory: MessageStoreFactory, tmp_path: Path):
+    "`dry_run` tells what a purge would do, and does none of it."
+    factory = _with_purge(
+        factory,
+        journal_path=tmp_path,
+        purge={
+            "keep_messages": _PURGE_KEEP,
+            "journal_keys": ["finess"],
+            "keep_journal": relativedelta(months=1),
+        },
+    )
+    store = factory.get_store("a")
+    await store.start()
+    ids = await _store_days(store, ["ab", "c", "d"])
+    # a month of journal that is old enough to go
+    (tmp_path / "a/2000/12").mkdir(parents=True)
+    (tmp_path / "a/2000/12/31.jsonl.gz").write_bytes(gzip.compress(b""))
+    journal_before = _tree(tmp_path)
+
+    dry_report = await store.purge(now=_PURGE_NOW, dry_run=True)
+
+    assert dry_report == {
+        "before": date(2001, 2, 28),
+        "purged": {date(2001, 2, 26): 2, date(2001, 2, 27): 1},
+        "journaled": True,
+        "journal_expired": ["2000/12"],
+        "journal_deleted": None,
+        "errors": [],
+    }
+    assert await _stored_ids(store) == ids
+    assert await store.total() == 4
+    assert await _search_ids(store) == ids
+    assert _tree(tmp_path) == journal_before
+
+    # the real one does what was told
+    assert await store.purge(now=_PURGE_NOW) == dry_report
+    assert await _stored_ids(store) == ids[3:]
+    assert _tree(tmp_path) == ["a", "a/2001", "a/2001/02", "a/2001/02/26.jsonl.gz", "a/2001/02/27.jsonl.gz"]
+
+
+async def test_purge_refuses_store_with_unfed_journal(factory: MessageStoreFactory, tmp_path: Path):
+    """A store that has a journal while its policy names no journal key
+    (any more) is not purged: going on would end the journal silently.
+    """
+    factory = _with_purge(factory, journal_path=tmp_path, purge={"keep_messages": _PURGE_KEEP})
+    store = factory.get_store("a")
+    other = factory.get_store("other")
+    await store.start()
+    await other.start()
+    ids = await _store_days(store, ["a", "b", "c"])
+    other_ids = await _store_days(other, ["a", "b", "c"])
+    (tmp_path / "a/2000/12").mkdir(parents=True)
+
+    report = await store.purge(now=_PURGE_NOW)
+
+    assert report["purged"] == {}
+    assert len(report["errors"]) == 1
+    assert str(tmp_path / "a") in report["errors"][0]
+    assert await _stored_ids(store) == ids
+    assert _tree(tmp_path) == ["a", "a/2000", "a/2000/12"]
+
+    # a store without a journal goes its way
+    report = await other.purge(now=_PURGE_NOW)
+
+    assert report["purged"] == {date(2001, 2, 26): 1, date(2001, 2, 27): 1}
+    assert report["errors"] == []
+    assert await _stored_ids(other) == other_ids[2:]
+
+    # and so does the first one once its journal folder is removed: the way to stop journaling it
+    shutil.rmtree(tmp_path / "a")
+    report = await store.purge(now=_PURGE_NOW)
+
+    assert report["purged"] == {date(2001, 2, 26): 1, date(2001, 2, 27): 1}
+    assert report["errors"] == []
+    assert await _stored_ids(store) == ids[2:]
+
+
+async def test_purge_force_deletes_unfed_journal(factory: MessageStoreFactory, tmp_path: Path):
+    """With `force`, the journal of a store whose policy names no
+    journal key (any more) is deleted as a whole, then the store is
+    purged as one that is not journaled. A dry run reports the same and
+    changes nothing.
+    """
+    factory = _with_purge(factory, journal_path=tmp_path, purge={"keep_messages": _PURGE_KEEP})
+    store = factory.get_store("a")
+    await store.start()
+    ids = await _store_days(store, ["a", "b", "c"])
+    # what earlier purges left, and a file that is none of theirs
+    (tmp_path / "a/2000/12").mkdir(parents=True)
+    (tmp_path / "a/2000/12/31.jsonl.gz").write_bytes(gzip.compress(b""))
+    (tmp_path / "a/2001/01").mkdir(parents=True)
+    (tmp_path / "a/notes.txt").write_text("kept by hand")
+    # the journal of another store
+    (tmp_path / "other/2000/12").mkdir(parents=True)
+    journal_tree = _tree(tmp_path)
+    expected = {
+        "before": date(2001, 2, 28),
+        "purged": {date(2001, 2, 26): 1, date(2001, 2, 27): 1},
+        "journaled": False,
+        "journal_expired": [],
+        "journal_deleted": ["2000/12", "2001/01"],
+        "errors": [],
+    }
+
+    assert await store.purge(now=_PURGE_NOW, dry_run=True, force=True) == expected
+    assert await _stored_ids(store) == ids
+    assert _tree(tmp_path) == journal_tree
+
+    assert await store.purge(now=_PURGE_NOW, force=True) == expected
+    assert await _stored_ids(store) == ids[2:]
+    assert _tree(tmp_path) == ["other", "other/2000", "other/2000/12"]
+
+    # nothing is left to force: the store is purged as any other, with or without it
+    for force in (True, False):
+        report = await store.purge(now=_PURGE_NOW, force=force)
+        assert report["journal_deleted"] is None
+        assert report["errors"] == []
+
+
+async def test_purge_force_changes_nothing_for_journaled_store(factory: MessageStoreFactory, tmp_path: Path):
+    """`force` is for a journal that the policy does not feed: a store
+    that is journaled is purged with it as without, and its journal
+    keeps what it has.
+    """
+    factory = _with_purge(
+        factory, journal_path=tmp_path, purge={"keep_messages": _PURGE_KEEP, "journal_keys": ["finess"]}
+    )
+    store = factory.get_store("a")
+    await store.start()
+    ids = await _store_days(store, ["a", "b", "c"])
+    (tmp_path / "a/2000/12").mkdir(parents=True)
+    (tmp_path / "a/2000/12/31.jsonl.gz").write_bytes(gzip.compress(b""))
+
+    report = await store.purge(now=_PURGE_NOW, force=True)
+
+    assert report == {
+        "before": date(2001, 2, 28),
+        "purged": {date(2001, 2, 26): 1, date(2001, 2, 27): 1},
+        "journaled": True,
+        "journal_expired": [],
+        "journal_deleted": None,
+        "errors": [],
+    }
+    assert await _stored_ids(store) == ids[2:]
+    # the days that were purged have their file, beside the one that was there
+    assert [file for file in _tree(tmp_path) if file.endswith(".jsonl.gz")] == [
+        "a/2000/12/31.jsonl.gz",
+        "a/2001/02/26.jsonl.gz",
+        "a/2001/02/27.jsonl.gz",
+    ]
+
+
+async def test_list_orphan_journals(factory: MessageStoreFactory, tmp_path: Path):
+    """A journal with neither a store nor a policy of its own is told
+    apart, for the caller to report; no purge touches it.
+    """
+    assert await factory.list_orphan_journals() == []
+
+    factory = _with_purge(
+        factory,
+        journal_path=tmp_path / "journal",
+        purge={
+            "keep_messages": _PURGE_KEEP,
+            "journal_keys": ["finess"],
+            "keep_journal": relativedelta(months=1),
+        },
+        purge_by_store={"configured": {}},
+    )
+    assert await factory.list_orphan_journals() == []
+
+    store = factory.get_store("stored")
+    await store.start()
+    await _store_days(store, ["a"])
+    for store_id in ("stored", "configured", "gone", "lost"):
+        (tmp_path / "journal" / store_id / "1999/01").mkdir(parents=True)
+
+    assert await factory.list_orphan_journals() == ["gone", "lost"]
+
+    report = await store.purge(now=_PURGE_NOW)
+    assert report["journal_expired"] == ["1999/01"]
+    assert (tmp_path / "journal/gone/1999/01").is_dir()
+    assert await factory.list_orphan_journals() == ["gone", "lost"]
+
+
+async def test_delete_orphan_journals(factory: MessageStoreFactory, tmp_path: Path):
+    """Of the journals that are named, only the ones with neither a
+    store nor a policy of their own are deleted; a dry run tells which
+    and deletes nothing.
+    """
+    assert await factory.delete_orphan_journals(["gone"], dry_run=False) == {}
+
+    factory = _with_purge(
+        factory,
+        journal_path=tmp_path / "journal",
+        purge={"keep_messages": _PURGE_KEEP, "journal_keys": ["finess"]},
+        purge_by_store={"configured": {}},
+    )
+    store = factory.get_store("stored")
+    await store.start()
+    await _store_days(store, ["a"])
+    for store_id in ("stored", "configured", "gone", "lost"):
+        (tmp_path / "journal" / store_id / "1999/01").mkdir(parents=True)
+    (tmp_path / "journal/gone/1999/02").mkdir()
+    journal_tree = _tree(tmp_path / "journal")
+    named = ["stored", "configured", "gone", "nowhere"]
+
+    assert await factory.delete_orphan_journals(named, dry_run=True) == {"gone": ["1999/01", "1999/02"]}
+    assert _tree(tmp_path / "journal") == journal_tree
+
+    assert await factory.delete_orphan_journals(named, dry_run=False) == {"gone": ["1999/01", "1999/02"]}
+    assert _tree(tmp_path / "journal") == [file for file in journal_tree if not file.startswith("gone")]
+    assert await factory.list_orphan_journals() == ["lost"]
+
+    assert await factory.delete_orphan_journals(named, dry_run=False) == {}
 
 
 async def test_list_stores_on_disk(factory: MessageStoreFactory):
@@ -1113,3 +2062,38 @@ def test_file_store_journal_path_errors(tmp_path: Path, journal_path: str):
 
     # (a name that merely begins like the other one is fine)
     msgstore.FileMessageStoreFactory(tmp_path / "store", journal_path=tmp_path / "store_journal")
+
+
+async def _journaled_store(factory: MessageStoreFactory, journal_path: Path) -> MessageStore:
+    """:return: A started store that, when purged (see `_PURGE_KEEP`),
+    journals the meta `finess` as it is and `ins` as a mere presence.
+    """
+    factory = _with_purge(
+        factory,
+        journal_path=journal_path,
+        purge={"keep_messages": _PURGE_KEEP, "journal_keys": ["finess"], "journal_presence_keys": ["ins"]},
+    )
+    store = factory.get_store("a")
+    await store.start()
+    return store
+
+
+async def test_get_purged(factory: MessageStoreFactory, tmp_path: Path):
+    "A purged message cannot be retrieved, with or without a journal: its id names nothing anymore."
+    store = await _journaled_store(factory, tmp_path)
+    ids = await _store_days(store, ["ab", "c", "d"])
+    await store.purge(now=_PURGE_NOW)
+
+    with pytest.raises(LookupError):
+        await store.get(ids[0])
+    with pytest.raises(LookupError):
+        await store.get_many(ids[:2])
+    with pytest.raises(LookupError):
+        await store.get_many([ids[3], ids[0]])
+    with pytest.raises(LookupError):
+        await store.get_preview_str(ids[0])
+    with pytest.raises(LookupError):
+        await store.get_msg_content(ids[0])
+    # what is left is retrieved as ever
+    assert (await store.get(ids[3]))["message"].payload == "d"
+    assert (await store.get_preview_str(ids[3])).payload == "d"

@@ -10,13 +10,22 @@
   reads no other day folder), so paging through a long history stays cheap. Results are
   unchanged. A `MessageStore` subclass written outside pypeman must now implement
   `_span_days(start_dt, end_dt)` and `_id_timestamp(id)` (see their docstrings).
-* The store factories take a purge policy (keyword arguments `purge`, the default policy,
-  `purge_by_store`, the policy of specific stores, and `journal_path`): `keep_messages`
-  tells how long a message stays in its store. A policy that cannot be followed (a
-  negative duration is one) raises `PypemanConfigError` when the factory is built.
+* Message stores can be purged. The store factories take a purge policy (keyword
+  arguments `purge`, the default policy, `purge_by_store`, the policy of specific stores,
+  and `journal_path`): `keep_messages` tells how long a message stays in its store, and
+  `MessageStore.purge()` deletes the whole days that are older, whatever the state of the
+  messages. A store whose policy has `journal_keys` or `journal_presence_keys` is
+  journaled: before the messages of a day are deleted, one line per message (id,
+  timestamp, state, and the named store meta, a presence key only telling whether there
+  was a value) is written to `<journal_path>/<store_id>/<yyyy>/<mm>/<dd>.jsonl.gz`,
+  a public format. The journal is expired by whole months, after `keep_journal`. A policy
+  that cannot be followed (a negative duration is one) raises `PypemanConfigError` when
+  the factory is built.
 * For the purge, a `MessageStoreFactory` subclass written outside pypeman must now
-  implement `list_stores_on_disk()`. `DatabaseMessageStore._delete` now commits: a
-  deletion that no later write committed was lost when the connection closed.
+  implement `list_stores_on_disk()`; a `MessageStore` subclass may implement
+  `_clean_day(day)`, `_clean_before(before)` and `_day_select(day, start_dt, end_dt)`.
+  `DatabaseMessageStore._delete` now commits: a deletion that no later write committed
+  was lost when the connection closed.
 ## [0.6.7](https://github.com/mhcomm/pypeman/compare/0.6.6...0.6.7)
 * Add python 3.11, 3.12, 3.13 and 3.14 compatibility
 * remove python 3.8 and 3.9 from supported versions

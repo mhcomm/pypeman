@@ -1332,7 +1332,7 @@ class StoreJournal:
     timestamp; see :class:`Line_`.
 
     Other tools read these files: the layout and the lines are a
-    public format.
+    public format, described in `docs/purge.rst`.
 
     Everything here is plain (blocking) file work.
     """

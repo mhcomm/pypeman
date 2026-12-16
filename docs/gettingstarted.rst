@@ -46,6 +46,11 @@ To list the enabled plugins and the effective settings: ::
     pypeman listplugins
     pypeman printsettings
 
+To delete the old messages of the message stores, as their purge policy tells
+(see :doc:`purge`): ::
+
+    pypeman purge [--dry-run] [--force] [STORE_ID ...]
+
 To launch a remote admin shell: ::
 
     pypeman shell

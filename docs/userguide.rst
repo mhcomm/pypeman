@@ -202,6 +202,9 @@ processing or replay a specific message (Not implemented yet). Each channel can 
 
 You don't use message stores directly but a MessageStoreFactory instance to allow reuse of a configuration.
 
+The factory also holds the purge policy of its stores: how long messages are kept, and what a journal
+keeps of the purged ones. See :doc:`purge`.
+
 Generic classes
 ```````````````
 

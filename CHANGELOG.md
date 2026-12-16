@@ -20,7 +20,7 @@
   was a value) is written to `<journal_path>/<store_id>/<yyyy>/<mm>/<dd>.jsonl.gz`,
   a public format. The journal is expired by whole months, after `keep_journal`. A policy
   that cannot be followed (a negative duration is one) raises `PypemanConfigError` when
-  the factory is built.
+  the factory is built. See `docs/purge.rst`.
 * New command `pypeman purge [--dry-run] [--force] [STORE_ID ...]` (`PurgePlugin`, on by default),
   meant for a cron, beside the running pypeman: it purges the stores named, or every
   store found on disk (the ones whose channel is gone too), prints one line per store,

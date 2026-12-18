@@ -384,7 +384,7 @@ async def test_search_dum_checks():
     await store.store(Message(payload=0))
 
     # still supported for now (this test is not contractual)
-    await store.search(start_dt="2002 12")
+    await store.search(start_dt="2002-12")
     await store.search(end_dt="2002-123 17:42")
 
     # broken time spans

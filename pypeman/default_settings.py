@@ -56,6 +56,7 @@ RETRY_STORE_PATH = None
 PLUGINS = [
     "pypeman.plugins.plugins.ListPluginsPlugin",
     "pypeman.plugins.graph.GraphPlugin",
+    "pypeman.plugins.purge.PurgePlugin",
     "pypeman.plugins.settings.PrintSettingsPlugin",
     "pypeman.plugins.remoteadmin.RemoteAdminPlugin",
     "pypeman.plugins.msgmetaextender.MsgMetaExtenderPlugin",

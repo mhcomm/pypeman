@@ -29,14 +29,25 @@ A channel associated with a message store will enable replaying
 a message through :meth:`BaseChannel.replay`. The
 :class:`pypeman.plugins.remoteadmin.RemoteAdminPlugin` plugin provides
 a more hands-on access to it on a running pypeman project.
+
+Messages do not stay for ever when the factory is given a purge policy
+(see :class:`MessageStoreFactory`): :meth:`MessageStore.purge` deletes
+the old ones, and may keep a few of their store-related meta in the
+journal of the store (:class:`StoreJournal`). The `purge` command,
+:class:`pypeman.plugins.purge.PurgePlugin`, does it for a whole project.
+What the journal kept is still found by :meth:`MessageStore.search`,
+when asked to (`journal`).
 """
 
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import logging
+import os
 import re
+import shutil
 import time
 from abc import ABC
 from abc import abstractmethod
@@ -55,8 +66,11 @@ from typing import TypedDict
 
 import aiosqlite
 from dateutil import parser as dateutilparser
+from dateutil.relativedelta import relativedelta
 
+from pypeman.exceptions import MessagePurged
 from pypeman.exceptions import PypemanConfigError
+from pypeman.message import DATE_FORMAT as MESSAGE_DATE_FORMAT
 from pypeman.message import Message
 
 
@@ -71,11 +85,100 @@ class MessageStoreFactory(ABC):
     Note for implementing classes: the constructor is expected to do
     precisely nothing, that is no new dir/file on fs or table in db...
 
+    The factory also holds the purge policy of its stores, which
+    :meth:`MessageStore.purge` follows. A policy is a dict with any of:
+        * `keep_messages`: how long a message stays in the store;
+            a store without it is never purged;
+        * `journal_keys`: names of the store-related meta that the
+            journal of the store keeps, as stored, of a purged message;
+        * `journal_presence_keys`: names of the ones the journal only
+            tells the presence of, never the value (it goes over
+            `journal_keys` for a name that is in both);
+        * `keep_journal`: how long a line stays in the journal;
+            without it the journal is never expired.
+    Both durations are a :class:`datetime.timedelta` or a
+    :class:`dateutil.relativedelta.relativedelta`, and are not
+    negative. A store is journaled when its policy has any journal key.
+
+    :param journal_path: (optional) Directory of the journals, see
+        :class:`StoreJournal`. Journal keys cannot go without it.
+    :param purge: (optional) Policy of every store.
+    :param purge_by_store: (optional) Policy of specific stores, by
+        `store_id`; the keys such a policy does not have are taken
+        from `purge`.
+    :raise PypemanConfigError: A policy that cannot be followed.
+
     :abstract:
     """
 
-    def __init__(self):
+    PURGE_POLICY_KEYS = ("keep_messages", "keep_journal", "journal_keys", "journal_presence_keys")
+
+    def __init__(
+        self,
+        *,
+        journal_path: str | PurePath | None = None,
+        purge: dict[str, Any] | None = None,
+        purge_by_store: dict[str, dict[str, Any]] | None = None,
+    ):
         self._stores: dict[str, MessageStore] = {}
+        # sanity check
+        if journal_path is not None and not isinstance(journal_path, (str, PurePath)):
+            raise PypemanConfigError("journal_path must be a path")  # pragma: no cover
+        self.journal_path = None if journal_path is None else Path(journal_path)
+        self._purge = dict(purge or {})
+        self._purge_by_store = {
+            store_id: dict(policy) for store_id, policy in (purge_by_store or {}).items()
+        }
+
+        # a typo fails here, at startup, and not when the purge runs
+        self._check_purge_policy("purge", self._purge)
+        for store_id in self._purge_by_store:
+            self._check_purge_policy(f"purge_by_store[{store_id!r}]", self.purge_policy(store_id))
+
+    def _check_purge_policy(self, name: str, policy: dict[str, Any]):
+        """Refuse a purge policy that :meth:`MessageStore.purge` could
+        not follow.
+
+        :param name: What the error calls the policy.
+        :param policy: Policy of a store, see :meth:`purge_policy`.
+        :raise PypemanConfigError: Telling what is wrong.
+        """
+        for key in policy:
+            if key not in self.PURGE_POLICY_KEYS:
+                known = ", ".join(self.PURGE_POLICY_KEYS)
+                raise PypemanConfigError(f"{name}: unknown purge policy key {key!r} (known: {known})")
+
+        for key in ("keep_messages", "keep_journal"):
+            if key not in policy:
+                continue
+            value = policy[key]
+            if not isinstance(value, (timedelta, relativedelta)):
+                raise PypemanConfigError(
+                    f"{name}: {key} must be a timedelta or a relativedelta, not {value!r}"
+                )
+            # the singular arguments of a relativedelta set a field of the date where the plural
+            # ones shift it: `now - relativedelta(day=60)` is the end of this month, not 60 days ago
+            fields = ("year", "month", "day", "weekday", "hour", "minute", "second", "microsecond")
+            if isinstance(value, relativedelta) and any(getattr(value, it) is not None for it in fields):
+                raise PypemanConfigError(
+                    f"{name}: {key} must be a duration, as relativedelta(days=60); {value!r} sets a date"
+                )
+            # one that goes forward makes everything too old, what is yet to come included
+            now = datetime.now()
+            if now < now - value:
+                raise PypemanConfigError(f"{name}: {key} must not be negative, {value!r} is")
+
+        for key in ("journal_keys", "journal_presence_keys"):
+            if key not in policy:
+                continue
+            value = policy[key]
+            # (a lone str would be taken for the names of its letters)
+            is_list = isinstance(value, (list, tuple, set, frozenset))
+            if not is_list or not all(isinstance(it, str) for it in value):
+                raise PypemanConfigError(f"{name}: {key} must be a list of meta names, not {value!r}")
+
+        if self.journal_path is None and (policy.get("journal_keys") or policy.get("journal_presence_keys")):
+            raise PypemanConfigError(f"{name}: journal keys need a journal_path")
 
     @abstractmethod
     def _new_store(self, store_id: str) -> MessageStore:
@@ -107,23 +210,93 @@ class MessageStoreFactory(ABC):
         :return: New or existing :class:`MessageStore` instance.
         """
         existing = self._stores.get(store_id)
-        return existing or self._stores.setdefault(store_id, self._new_store(store_id))
+        if existing:
+            return existing
+        store = self._stores[store_id] = self._new_store(store_id)
+        # private usage in friend class
+        store._purge_policy = self.purge_policy(store_id)
+        if self.journal_path is not None:
+            store.journal = StoreJournal(self.journal_path / store_id)
+        return store
 
     def list_store(self) -> list[str]:
         """List of instanciated stores' `store_id`.
 
         Remark: this only lists stores instanciated _during this run_
         of the pypeman project; if other stores where once created but
-        are not currently used, they will not appear.
+        are not currently used, they will not appear. For these see
+        :meth:`list_stores_on_disk`.
 
         :return: List.
         """
         return list(self._stores.keys())
 
-    async def delete_store(self, store_id: str):
-        """Delete the whole store and everything associated with it.
+    @abstractmethod
+    async def list_stores_on_disk(self) -> list[str]:
+        """List the `store_id` of every store the backing storage
+        holds: the ones created by any run of the pypeman project, be
+        they instanciated during this run or not.
 
-        Really only meant to be used in testing.
+        Note for implementing classes: nothing is created, the backing
+        storage itself may not exist yet.
+
+        :return: Sorted list.
+        """
+
+    def purge_policy(self, store_id: str) -> dict[str, Any]:
+        """Purge policy of a store: the one given for it, completed
+        with the default one (see the class for what it is made of).
+
+        :param store_id: Identifier of the store, instanciated or not.
+        :return: Policy dict; empty when there is nothing to follow.
+        """
+        return {**self._purge, **self._purge_by_store.get(store_id, {})}
+
+    async def list_orphan_journals(self) -> list[str]:
+        """List the `store_id` of the journals that nothing accounts
+        for anymore: no store in the backing storage, no policy given
+        for it in `purge_by_store`.
+
+        No purge gets to such a journal, so it is never expired: how
+        long it had to be kept is not known. It is up to the caller to
+        report these.
+
+        :return: Sorted list.
+        """
+        if self.journal_path is None or not self.journal_path.is_dir():
+            return []
+        stores = await self.list_stores_on_disk()
+        return sorted(
+            child.name
+            for child in self.journal_path.iterdir()
+            if child.is_dir() and child.name not in stores and child.name not in self._purge_by_store
+        )
+
+    async def delete_orphan_journals(self, store_ids: list[str], dry_run: bool) -> dict[str, list[str]]:
+        """Delete, among the journals that :meth:`list_orphan_journals`
+        gives, the ones that are named. No other journal is touched,
+        whatever is named.
+
+        !CAUTION! this cannot be undone.
+
+        :param store_ids: The `store_id` of the journals to delete.
+        :param dry_run: When true nothing is deleted.
+        :return: The journals deleted (or that would be), by
+            `store_id`, each with its months as
+            :meth:`StoreJournal.delete` gives them.
+        """
+        return {
+            store_id: StoreJournal(self.journal_path / store_id).delete(dry_run)
+            for store_id in await self.list_orphan_journals()
+            if store_id in store_ids
+        }
+
+    async def delete_store(self, store_id: str):
+        """Delete the whole store and everything associated with it,
+        its journal aside (see :meth:`StoreJournal.delete`).
+
+        Meant for testing, and for the `purge` command when it is told
+        to delete the stores that no channel uses.
         !CAUTION! this cannot be undone.
 
         This is a method on the factory and not on the store for book
@@ -173,6 +346,7 @@ class MessageStore(ABC):
         * :meth:`total`
         * :meth:`get`
         * :meth:`search`
+        * :meth:`purge`
 
     A valid deriving class must at least provide implementation for:
         * :meth:`_store`
@@ -182,10 +356,15 @@ class MessageStore(ABC):
         * :meth:`_get_storemeta`
         * :meth:`_set_storemeta`
         * :meth:`_span_select`
+        * :meth:`_span_days`
+        * :meth:`_id_timestamp`
 
     It may also override:
         * :meth:`_start` -- default is no-op
         * :meth:`_stop` -- default is no-op
+        * :meth:`_clean_day` -- default is no-op
+        * :meth:`_clean_before` -- default is no-op
+        * :meth:`_day_select` -- default is :meth:`_span_select`
         * :meth:`get_many` -- default might be inefficient
 
     :abstract:
@@ -200,8 +379,23 @@ class MessageStore(ABC):
         message: Message
         state: Message.State_  # TODO: remove in favor of _['meta']['state']
 
+    class PurgeReport_(TypedDict):
+        """What :meth:`purge` did (with `dry_run`: what it would do)."""
+
+        before: date | None  # first day that is kept; None when nothing tells to purge the store
+        purged: dict[date, int]  # the days purged, each with the number of messages deleted
+        journaled: bool  # whether the purged messages have a line in the journal
+        journal_expired: list[str]  # the months the journal lost, as '<year>/<month>'
+        journal_deleted: list[str] | None  # the months of the journal that `force` deleted; None without that
+        errors: list[str]  # what went wrong: a message that was kept, a store that was not purged
+
     def __init__(self):
         self._active = False
+        # both come from the factory (so a store built without one is never purged)
+        self._purge_policy: dict[str, Any] = {}
+        # where `purge` keeps what the policy tells of the messages it deletes;
+        # None when the factory has no `journal_path`
+        self.journal: StoreJournal | None = None
 
     def __str__(self):
         """Short store identity for logs; subclasses add what they are backed by."""
@@ -217,6 +411,28 @@ class MessageStore(ABC):
         """(implementation) Called at teardown to finalize the store.
 
         This method is not marked as abstract and thus not required.
+        """
+
+    async def _clean_day(self, day: date):
+        """(implementation) Called by :meth:`purge` once every message
+        of a day is deleted, to drop what the store may still hold for
+        that day.
+
+        This method is not marked as abstract and thus not required.
+
+        :param day: A day :meth:`_span_days` gave.
+        """
+
+    async def _clean_before(self, before: date):
+        """(implementation) Called by :meth:`purge` once the messages
+        are deleted, to drop what the store may still hold for the
+        days before `before` that have no message: the ones
+        :meth:`_clean_day` was never called for (a purge that died,
+        messages deleted one by one).
+
+        This method is not marked as abstract and thus not required.
+
+        :param before: First day that is kept.
         """
 
     @abstractmethod
@@ -300,6 +516,67 @@ class MessageStore(ABC):
         :param end_dt: (optional) Exclusive upper bound, or None.
         """
 
+    @abstractmethod
+    async def _span_days(self, start_dt: datetime | None, end_dt: datetime | None) -> list[date]:
+        """(implementation) Gather the days of the messages that fall
+        within the given time frame. The day of a message is the date
+        of its timestamp.
+
+        These must be sorted (increasing), each one given once.
+
+        :meth:`search` walks these days, asking :meth:`_day_select`
+        for one day at a time (midnight to midnight) until it has
+        enough. So a day given here that has no message within the
+        time frame is harmless, while the messages of a day left out
+        are never found.
+
+        Note for implementing classes: `start_dt < end_dt` is
+        verified, as well as `self.total() != 0`. This operation is
+        considered cheaper than :meth:`_span_select`.
+
+        :param start_dt: (optional) Inclusive lower bound, or None.
+        :param end_dt: (optional) Exclusive upper bound, or None.
+        """
+
+    async def _day_select(self, day: date, start_dt: datetime | None, end_dt: datetime | None) -> list[str]:
+        """(implementation) Gather the ids for the messages of one day
+        that fall within the given time frame, sorted as with
+        :meth:`_span_select`.
+
+        :meth:`search` and :meth:`purge` walk the days that
+        :meth:`_span_days` gave with it. The time frame they give
+        holds nothing of another day: it goes from the midnight the
+        day begins with to the next one, or from/to the bound that
+        :meth:`_span_days` was given when the day is the first/last
+        one (the bound is handed over as it was, None included).
+
+        This method is not marked as abstract and thus not required:
+        with such a time frame, :meth:`_span_select` gives the same.
+        It is for a store whose :meth:`_span_select` first checks the
+        time frame against what it knows of its messages: here the
+        day was already told to have some.
+
+        :param day: A day :meth:`_span_days` gave.
+        :param start_dt: (optional) Inclusive lower bound, or None.
+        :param end_dt: (optional) Exclusive upper bound, or None.
+        """
+        return await self._span_select(start_dt, end_dt)
+
+    @abstractmethod
+    async def _id_timestamp(self, id: str) -> datetime:
+        """(implementation) Retrieve the timestamp of a message from
+        its id.
+
+        Note to implementing classes: when the id itself holds the
+        timestamp, there is no need to check that a message is stored
+        under it.
+
+        :param id: Store-dependant id.
+        :return: Timestamp of the message.
+        :raise LookupError: When the timestamp cannot be told: the id
+            does not hold it and does not name a stored message.
+        """
+
     async def start(self):
         """Called at startup to initialize the store."""
         await self._start()
@@ -362,14 +639,44 @@ class MessageStore(ABC):
         :return: Message store entry, with the message as it was
             stored and a store-related meta dict.
         :raise LookupError: When the id does not name a stored message.
+            It is a :class:`pypeman.exceptions.MessagePurged` when the
+            message was purged, if the journal has its line and the ids
+            of the store hold the timestamp.
         """
-        meta = await self._get_storemeta(id)
+        try:
+            meta = await self._get_storemeta(id)
+            message = await self._get_message(id)
+        except LookupError:
+            await self._raise_if_purged(id)
+            raise
         return {
             "id": id,
             "meta": meta,
-            "message": await self._get_message(id),
+            "message": message,
             "state": meta["state"],  # TODO: phase out/remove
         }
+
+    async def _raise_if_purged(self, id: str):
+        """(internal) Called once an id was found to name no stored
+        message: when the journal of the store has a line for that id,
+        raise the error that tells the message was purged.
+
+        This is only told by a store whose ids hold the timestamp (see
+        :meth:`_id_timestamp`): the line is then in the file of a known
+        day. For the other stores, every file of the journal would have
+        to be read.
+
+        :param id: Store-dependant id.
+        :raise MessagePurged: When the message was purged.
+        """
+        if self.journal is None:
+            return
+        try:
+            day = (await self._id_timestamp(id)).date()
+        except LookupError:
+            return
+        if any(line["id"] == id for line in self.journal.read_day(day)):
+            raise MessagePurged(f"message {id!r} was purged: only its journal line is left")
 
     async def get_many(self, ids: list[str]) -> list[StoredEntry_]:
         """Retrieve multiple store entries at once.
@@ -555,10 +862,15 @@ class MessageStore(ABC):
         TODO: remove it.
 
         :param id: Store-dependant id.
-        :raise LookupError: When the id does not name a stored message.
+        :raise LookupError: When the id does not name a stored message
+            (as :meth:`get`, it tells when the message was purged).
         :return: go figure.
         """
-        return await self._get_message(id)
+        try:
+            return await self._get_message(id)
+        except LookupError:
+            await self._raise_if_purged(id)
+            raise
 
     async def get_payload_str(self, id: str) -> str:
         """Shorthand to get a representation of the message's payload.
@@ -601,6 +913,7 @@ class MessageStore(ABC):
         text: str | None = None,
         rtext: str | None = None,
         meta: dict[str, str] | None = None,
+        journal: bool = False,
     ) -> list[StoredEntry_] | dict[str, list[StoredEntry_]]:
         """Fetch a list of message entries according to specification.
 
@@ -648,13 +961,30 @@ class MessageStore(ABC):
             request params, are prefixed with "meta_" (eg.
             "meta_state" "meta_rtext_url") but here they no longer are.
 
+        :param journal: When true, the messages that :meth:`purge`
+            deleted are searched too, as far as the journal of the
+            store has a line for them (see :class:`StoreJournal`).
+            Such a message is given under the id it had, with its
+            state and what the journal kept of its meta. Its
+            `message` is a stand-in: an empty message that has the
+            timestamp of the purged one and nothing else of it (no
+            payload, another uuid). It is counted, ordered, grouped
+            and filtered on its meta as a stored one, `start_id` may
+            name it, and neither `text` nor `rtext` match it.
+            A message that is (still, or again) stored is given as
+            stored, whatever the journal has of it.
+
         :return: List of fitting message entries or, if `group_by` is
             given, dict of group to list of fitting message entries.
         """
         logger.debug("searching %r for %s messages, start at %s", self, count, start_id)
 
+        # (a store that has no journal has nothing more to give)
+        journal = journal and self.journal is not None
+
         # early dum check (as per contract, don't call _span_select in this case)
-        if 0 == await self.total():
+        store_is_empty = 0 == await self.total()
+        if store_is_empty and not journal:
             return [] if group_by is None else {}
 
         # TODO: phase out the 'str' option, this should be caller responsibility
@@ -697,35 +1027,132 @@ class MessageStore(ABC):
         payload_filt = _MsgFilt(order_by_payload, group_by_payload, text, rtext)
         meta_filt = _MetaFilt(order_by_meta, group_by_meta, meta)
 
-        span = await self._span_select(start_dt, end_dt)
-        if reverse:
-            span.reverse()
-        if start_id:
-            # +1: excluding start id; note that this already raises if `start_id` is not in
-            cut = span.index(start_id) + 1
-            span = span[cut:]
+        # the days to walk; what a day holds is only asked for when the walk gets to it
+        # (as per contract, no span selection on an empty store)
+        store_days = [] if store_is_empty else await self._span_days(start_dt, end_dt)
+        span_days = store_days
+        journal_days: list[date] = []
+        # the bounds of the span, written as the timestamp of a journal line
+        journal_start: str | None = None
+        journal_end: str | None = None
+        if journal:
+            # the journal tells the time as the messages do, naive and local: a bound
+            # that has a time zone (the database store takes them) is brought to it
+            journal_start_dt = start_dt
+            if start_dt is not None and start_dt.tzinfo is not None:
+                journal_start_dt = start_dt.astimezone().replace(tzinfo=None)
+            journal_end_dt = end_dt
+            if end_dt is not None and end_dt.tzinfo is not None:
+                journal_end_dt = end_dt.astimezone().replace(tzinfo=None)
 
+            journal_days = self.journal.days(journal_start_dt, journal_end_dt)
+            span_days = sorted({*store_days, *journal_days})
+            if journal_start_dt is not None:
+                journal_start = journal_start_dt.strftime(MESSAGE_DATE_FORMAT)
+            if journal_end_dt is not None:
+                journal_end = journal_end_dt.strftime(MESSAGE_DATE_FORMAT)
+
+        days = span_days[::-1] if reverse else span_days
+        start_day: date | None = None
+        if start_id:
+            try:
+                start_day = (await self._id_timestamp(start_id)).date()
+            except LookupError:
+                # no message is stored under that id, and the id itself does not tell its day:
+                # it may be a purged message, whose day is the one of the journal file it is in
+                for day in journal_days:
+                    if any(line["id"] == start_id for line in self.journal.read_day(day)):
+                        start_day = day
+                        break
+                if start_day is None:
+                    raise ValueError(f"start_id {start_id!r} does not name a stored message")
+            if start_day not in days:
+                raise ValueError(f"start_id {start_id!r} does not name a message of the time span")
+            # the walk begins with the day of `start_id`
+            days = days[days.index(start_day):]
+
+        days_in_store = set(store_days)
         filtered: list[MessageStore.StoredEntry_] = []
 
         needed = count
-        span_len = len(span)
-        scan_head = 0
-        # continuously grab however-many messages needed, filter and append
-        # until fulfilled (0 == needed) or exhausted (scan_head >= span_len)
-        while needed and scan_head < span_len:
-            available = span_len - scan_head
-            grab = min(needed, available)
+        for day in days:
+            # fulfilled; the day of `start_id` is still looked into: a `start_id` that is not in must raise
+            if not needed and day != start_day:
+                break
 
-            scan_ahead = scan_head + grab
-            chunk = (
-                [await self.get(span[0])]
-                if 1 == grab  # as per `get_many`'s contract
-                else await self.get_many(span[scan_head:scan_ahead])
-            )
-            filtered.extend(it for it in chunk if payload_filt.filter(it) and meta_filt.filter(it))
+            # the ids of this day: the bounds of the span only cut its first and its last day
+            # (they are handed over as given and never compared to a day: the
+            # database store takes time zone aware bounds, a day has no time zone)
+            # The store is only asked about the days it gave: one that is only in the journal has none.
+            day_ids: list[str] = []
+            if day in days_in_store:
+                day_start = datetime(day.year, day.month, day.day)
+                day_ids = await self._day_select(
+                    day,
+                    start_dt if day == store_days[0] else day_start,
+                    end_dt if day == store_days[-1] else day_start + timedelta(days=1),
+                )
 
-            needed = count - len(filtered)
-            scan_head = scan_ahead
+            # the journal lines of this day, by id, cut by the same bounds
+            # (timestamps are written in a way that makes them compare as the times they tell)
+            # The journal is looked at now, whoever gave the day, and after the store: a purge that
+            # runs beside may have moved the day since the days were listed, file written first.
+            day_lines: dict[str, StoreJournal.Line_] = {}
+            if journal:
+                day_stored_ids = set(day_ids)
+                for line in self.journal.read_day(day):
+                    if journal_start is not None and line["timestamp"] < journal_start:
+                        continue
+                    if journal_end is not None and journal_end <= line["timestamp"]:
+                        continue
+                    # a message that is still in the store (the purge died before
+                    # deleting it), or in it again, is given as the store has it
+                    if line["id"] not in day_stored_ids:
+                        day_lines[line["id"]] = line
+            if day_lines:
+                # the ids of this day from both, in time order
+                timestamps = {id: line["timestamp"] for id, line in day_lines.items()}
+                for id in day_ids:
+                    timestamps[id] = (await self._id_timestamp(id)).strftime(MESSAGE_DATE_FORMAT)
+                # (the sort is stable: of two that have the same timestamp, the stored one comes first)
+                day_ids = sorted([*day_ids, *day_lines], key=lambda id: timestamps[id])
+
+            if reverse:
+                day_ids.reverse()
+            if day == start_day:
+                if start_id not in day_ids:
+                    raise ValueError(f"start_id {start_id!r} does not name a message of the time span")
+                # +1: excluding start id
+                cut = day_ids.index(start_id) + 1
+                day_ids = day_ids[cut:]
+            if day_lines and not payload_filt.nofilt:
+                # a purged message has no payload for `text` or `rtext` to be found in
+                day_ids = [id for id in day_ids if id not in day_lines]
+
+            day_len = len(day_ids)
+            scan_head = 0
+            # continuously grab however-many messages needed, filter and append
+            # until fulfilled (0 == needed) or exhausted (scan_head >= day_len)
+            while needed and scan_head < day_len:
+                available = day_len - scan_head
+                grab = min(needed, available)
+
+                scan_ahead = scan_head + grab
+                chunk_ids = day_ids[scan_head:scan_ahead]
+                stored_ids = [id for id in chunk_ids if id not in day_lines]
+                stored_entries: list[MessageStore.StoredEntry_] = []
+                if 1 == len(stored_ids):  # as per `get_many`'s contract
+                    stored_entries = [await self.get(stored_ids[0])]
+                elif stored_ids:
+                    stored_entries = await self.get_many(stored_ids)
+                entries = dict(zip(stored_ids, stored_entries))
+                chunk = [
+                    entries[id] if id in entries else self._journal_entry(day_lines[id]) for id in chunk_ids
+                ]
+                filtered.extend(it for it in chunk if payload_filt.filter(it) and meta_filt.filter(it))
+
+                needed = count - len(filtered)
+                scan_head = scan_ahead
 
         # a word to (whoever) when :param:`order_by` is by timestamp,
         # ie `order_by_payload == "timestamp"`, `filtered` will always
@@ -743,6 +1170,310 @@ class MessageStore(ABC):
             grouped.setdefault(group(it), []).append(it)
         logger.debug("found %d message(s), in %d group(s)", len(filtered), len(grouped))
         return grouped
+
+    @staticmethod
+    def _journal_entry(line: StoreJournal.Line_) -> StoredEntry_:
+        """(internal) Make the entry that :meth:`search` gives for
+        a purged message out of its journal line.
+
+        :param line: Line of the journal of the store.
+        :return: Entry with a stand-in for the message.
+        """
+        # of the message nothing is left but its timestamp (not even its uuid: an id is opaque)
+        message = Message()
+        message.timestamp = datetime.strptime(line["timestamp"], MESSAGE_DATE_FORMAT)
+        return {
+            "id": line["id"],
+            "meta": {"state": line["state"], **line["meta"]},
+            "message": message,
+            "state": line["state"],
+        }
+
+    async def purge(
+        self, now: datetime | None = None, dry_run: bool = False, force: bool = False
+    ) -> PurgeReport_:
+        """Delete the messages that are older than the `keep_messages`
+        of the store's purge policy (see :class:`MessageStoreFactory`),
+        whatever their state.
+
+        Days go as a whole: the ones before the day of
+        `now - keep_messages`.
+
+        In a journaled store, a line for each message of a day is
+        written to the journal (see :class:`StoreJournal`) before the
+        messages of that day are deleted; no message is deserialized
+        for it. A message whose store-related meta cannot be read has
+        no line to give: it is kept and reported. Then the journal
+        loses the months that ended before the day of
+        `now - keep_journal`.
+
+        A store whose journal folder exists, while its purge policy
+        names no journal key (any more), is not purged, and this is
+        reported as an error. Purging it would delete messages without
+        writing them to the journal: a policy that lost its journal
+        keys by mistake would leave a hole in the journal that nobody
+        sees. To stop journaling a store on purpose, purge it with
+        `force`: its journal is deleted as a whole, then the store is
+        purged as any store that is not journaled. `force` changes
+        nothing for another store: one that is journaled, one that has
+        no journal.
+
+        !CAUTION! this cannot be undone.
+
+        :param now: (optional) Stand-in for the current time.
+        :param dry_run: When true nothing is written nor deleted; the
+            report is the one of the purge that did not happen.
+        :param force: When true, the journal that the policy does not
+            feed (any more) is deleted, and the store is purged.
+        :return: What was done.
+        """
+        policy = self._purge_policy
+        journal_keys = sorted(policy.get("journal_keys", ()))
+        presence_keys = sorted(policy.get("journal_presence_keys", ()))
+        report: MessageStore.PurgeReport_ = {
+            "before": None,
+            "purged": {},
+            "journaled": bool(journal_keys or presence_keys),
+            "journal_expired": [],
+            "journal_deleted": None,
+            "errors": [],
+        }
+        now = now or datetime.now()
+
+        unfed_journal = not report["journaled"] and self.journal is not None and self.journal.path.exists()
+        if unfed_journal and not force:
+            report["errors"].append(
+                f"not purged: it has a journal ({self.journal.path}) but no journal key in its purge policy"
+            )
+            return report
+        if unfed_journal:
+            logger.warning("deleting the journal of %r, dry run: %s", self, dry_run)
+            report["journal_deleted"] = self.journal.delete(dry_run)
+        if "keep_messages" not in policy:
+            return report
+        report["before"] = (now - policy["keep_messages"]).date()
+        logger.debug("purging %r of its messages before %s, dry run: %s", self, report["before"], dry_run)
+
+        # (as per contract, no span selection on an empty store)
+        if 0 != await self.total():
+            before_dt = datetime(report["before"].year, report["before"].month, report["before"].day)
+            for day in await self._span_days(None, before_dt):
+                day_start = datetime(day.year, day.month, day.day)
+                ids = await self._day_select(day, day_start, day_start + timedelta(days=1))
+                day_len = len(ids)
+
+                if report["journaled"]:
+                    lines: list[StoreJournal.Line_] = []
+                    for id in ids:
+                        # only what is cheap to get: the message itself is never read
+                        try:
+                            meta = await self._get_storemeta(id)
+                            # (what the file store makes of a meta file that a crash left empty)
+                            if not meta.get("state"):
+                                raise ValueError("no state in it")
+                        except (LookupError, ValueError) as exc:
+                            report["errors"].append(
+                                f"message {id} kept: its store meta cannot be read ({exc!r})"
+                            )
+                            continue
+                        journal_meta = {key: meta[key] for key in journal_keys if key in meta}
+                        for key in presence_keys:
+                            info = meta.get(key, [])
+                            values: list[Any] = info if isinstance(info, list) else [info]
+                            present = any(value not in ("", None) for value in values)
+                            journal_meta[key] = ["1"] if present else [""]
+                        timestamp = await self._id_timestamp(id)
+                        lines.append(
+                            {
+                                "id": id,
+                                "timestamp": timestamp.strftime(MESSAGE_DATE_FORMAT),
+                                "state": meta["state"],
+                                "meta": journal_meta,
+                            }
+                        )
+                    # from here on, only the messages that have their line are deleted
+                    ids = [line["id"] for line in lines]
+
+                    if lines and not dry_run:
+                        # the day may have a file already: a purge that died after writing it left
+                        # messages behind, which are here again. Each id has one line, the new one.
+                        by_id = {line["id"]: line for line in self.journal.read_day(day) + lines}
+                        self.journal.write_day(
+                            day,
+                            sorted(by_id.values(), key=lambda line: (line["timestamp"], line["id"])),
+                        )
+
+                if not dry_run:
+                    for id in ids:
+                        await self._delete(id)
+                        self._cached_total -= 1
+                    # with a message kept, the day is left as it is
+                    if len(ids) == day_len:
+                        await self._clean_day(day)
+                report["purged"][day] = len(ids)
+                logger.debug("purged %d message(s) of %s out of %d", len(ids), day, day_len)
+
+        if not dry_run:
+            await self._clean_before(report["before"])
+
+        if report["journaled"] and "keep_journal" in policy:
+            report["journal_expired"] = self.journal.expire((now - policy["keep_journal"]).date(), dry_run)
+        return report
+
+
+class StoreJournal:
+    """What is kept of the messages that :meth:`MessageStore.purge`
+    deleted from one store.
+
+    The journal of a store is a directory, away from the store, with
+    one file per day that had messages purged:
+    `<path>/<year>/<month>/<day>.jsonl.gz`. A file is a gzip-ed text of
+    one JSON object per line, one line per message, sorted by
+    timestamp; see :class:`Line_`.
+
+    Other tools read these files: the layout and the lines are a
+    public format, described in `docs/purge.rst`.
+
+    Everything here is plain (blocking) file work.
+    """
+
+    class Line_(TypedDict):
+        """Data format of a line."""
+
+        id: str  # the id the message had in its store
+        timestamp: str  # as `Message.timestamp_str`
+        state: Message.State_  # the state the message was in
+        meta: dict[str, Any]  # the store-related meta, cut down to what the purge policy names
+
+    _DAY_FILE = re.compile(r"(?P<year>[0-9]{4})/(?P<month>[0-9]{2})/(?P<day>[0-9]{2})\.jsonl\.gz")
+
+    def __init__(self, path: Path):
+        self.path = path
+        # reminder: don't touch file system here!
+
+    def day_file(self, day: date) -> Path:
+        """Build the path of the file where the lines of a day are/would be.
+
+        :param day: Day of the timestamp of the messages.
+        :return: File path.
+        """
+        return self.path / f"{day.year:04}" / f"{day.month:02}" / f"{day.day:02}.jsonl.gz"
+
+    def days(self, start_dt: datetime | None, end_dt: datetime | None) -> list[date]:
+        """Gather the days that have a file and fall within the given
+        time frame (same one as for :meth:`MessageStore._span_days`).
+
+        :param start_dt: (optional) Inclusive lower bound, or None.
+        :param end_dt: (optional) Exclusive upper bound, or None.
+        :return: Sorted list, empty when there is no journal at all.
+        """
+        start_date = date.min if start_dt is None else start_dt.date()
+        # `end_dt` is excluded: when it is a midnight, the day it begins is not of the span
+        end_date = date.max if end_dt is None else (end_dt - timedelta.resolution).date()
+
+        days: list[date] = []
+        for file in self.path.glob("*/*/*"):
+            res = StoreJournal._DAY_FILE.fullmatch(file.relative_to(self.path).as_posix())
+            if not res:
+                continue
+            day = date(int(res["year"]), int(res["month"]), int(res["day"]))
+            if start_date <= day <= end_date:
+                days.append(day)
+        return sorted(days)
+
+    def read_day(self, day: date) -> list[Line_]:
+        """Retrieve the lines of a day.
+
+        :param day: Day of the timestamp of the messages.
+        :return: The lines as they are in the file, none without a file.
+        """
+        file = self.day_file(day)
+        if not file.exists():
+            return []
+        with gzip.open(file, "rt", encoding="utf-8") as f:
+            return [json.loads(line) for line in f]
+
+    def write_day(self, day: date, lines: list[Line_]):
+        """Write the file of a day, in place of the one there may be.
+
+        The file is written aside then renamed, so that whoever reads
+        it gets a whole file, the former one or this one. It is on
+        disk, under its name, when this returns.
+
+        :param day: Day of the timestamp of the messages.
+        :param lines: Every line of the day, sorted.
+        """
+        file = self.day_file(day)
+        # the directories that are to be created, from the one of the file up
+        new_dirs: list[Path] = []
+        parent = file.parent
+        while not parent.exists():
+            new_dirs.append(parent)
+            parent = parent.parent
+        file.parent.mkdir(parents=True, exist_ok=True)
+
+        # (a name of its own: another purge may be writing the file of the same day)
+        tmp_file = file.with_name(f"{file.name}.{os.getpid()}.tmp")
+        with tmp_file.open("wb") as raw:
+            with gzip.open(raw, "wt", encoding="utf-8") as f:
+                for line in lines:
+                    f.write(json.dumps(line) + "\n")
+            # on disk before it takes its name: the messages it tells of are deleted right after
+            raw.flush()
+            os.fsync(raw.fileno())
+        os.replace(tmp_file, file)
+
+        # a name is on disk once its directory is: the one of the file,
+        # and the one of each directory that was created
+        for directory in (file.parent, *(new_dir.parent for new_dir in new_dirs)):
+            fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    def expire(self, before: date, dry_run: bool) -> list[str]:
+        """Delete the months that ended before a day, then the years
+        left empty.
+
+        The age of a month is the one its path tells, whenever its
+        files were written.
+
+        :param before: First day that is kept: a month goes when its
+            last day is before it.
+        :param dry_run: When true nothing is deleted.
+        :return: The months deleted (or that would be), as
+            `'<year>/<month>'`, sorted.
+        """
+        expired: list[str] = []
+        for month_dir in sorted(self.path.glob("[0-9][0-9][0-9][0-9]/[0-9][0-9]")):
+            year_dir = month_dir.parent
+            # its last day is before `before` when the month after it has begun by then
+            next_month = date(int(year_dir.name), int(month_dir.name), 1) + relativedelta(months=1)
+            if before < next_month:
+                continue
+            expired.append(f"{year_dir.name}/{month_dir.name}")
+            if dry_run:
+                continue
+            shutil.rmtree(month_dir)
+            if next(year_dir.iterdir(), None) is None:
+                year_dir.rmdir()
+        return expired
+
+    def delete(self, dry_run: bool) -> list[str]:
+        """Delete the journal as a whole, its directory included.
+
+        !CAUTION! this cannot be undone.
+
+        :param dry_run: When true nothing is deleted.
+        :return: The months deleted (or that would be), as
+            :meth:`expire` gives them.
+        """
+        # (every month ended before the last day there is)
+        months = self.expire(date.max, dry_run)
+        if not dry_run:
+            shutil.rmtree(self.path)
+        return months
 
 
 class _MsgFilt:
@@ -909,6 +1640,9 @@ class NullMessageStoreFactory(MessageStoreFactory):  # pragma: no cover
     async def _delete_store(self, store: MessageStore):
         pass
 
+    async def list_stores_on_disk(self) -> list[str]:
+        return []
+
 
 class NullMessageStore(MessageStore):  # pragma: no cover
     # made it a singleton for now, we could instead choose to have
@@ -945,6 +1679,13 @@ class NullMessageStore(MessageStore):  # pragma: no cover
     async def _span_select(self, start_dt: datetime | None, end_dt: datetime | None) -> list[str]:
         return []
 
+    async def _span_days(self, start_dt: datetime | None, end_dt: datetime | None) -> list[date]:
+        return []
+
+    async def _id_timestamp(self, id: str) -> datetime:
+        """broken invariant: does not return :class:`datetime`"""
+        return NotImplemented
+
 
 class MemoryMessageStoreFactory(MessageStoreFactory):
     """An in-memory message store.
@@ -960,6 +1701,10 @@ class MemoryMessageStoreFactory(MessageStoreFactory):
         # private usage in friend class
         store._sorted.clear()
         store._mapped.clear()
+
+    async def list_stores_on_disk(self) -> list[str]:
+        # nothing outlives the run: the stores it instanciated are all there is
+        return sorted(self.list_store())
 
 
 class MemoryMessageStore(MessageStore):
@@ -1041,6 +1786,14 @@ class MemoryMessageStore(MessageStore):
 
         return [msg["message"]["uuid"] for msg in self._sorted[start:end]]
 
+    async def _span_days(self, start_dt: datetime | None, end_dt: datetime | None) -> list[date]:
+        # everything is at hand: nothing cheaper than the selection itself
+        ids = await self._span_select(start_dt, end_dt)
+        return sorted({self._mapped[id]["timestamp"].date() for id in ids})
+
+    async def _id_timestamp(self, id: str) -> datetime:
+        return self._mapped[id]["timestamp"]
+
 
 class FileMessageStoreFactory(MessageStoreFactory):
     """A filesystem-based message store.
@@ -1054,12 +1807,30 @@ class FileMessageStoreFactory(MessageStoreFactory):
     """
 
     # TODO: see if both the parameter and the property names can be harmonized/privatized
-    def __init__(self, path: str | PurePath):
-        super().__init__()
+    def __init__(
+        self,
+        path: str | PurePath,
+        *,
+        journal_path: str | PurePath | None = None,
+        purge: dict[str, Any] | None = None,
+        purge_by_store: dict[str, dict[str, Any]] | None = None,
+    ):
+        super().__init__(journal_path=journal_path, purge=purge, purge_by_store=purge_by_store)
         # sanity check
         if not isinstance(path, (str, PurePath)):
             raise PypemanConfigError("file message store requires a path")  # pragma: no cover
         self.base_path = PurePath(path)
+
+        # every folder of `base_path` is a store, every folder of `journal_path` a journal:
+        # none of the two may hold the other (compared as written, without following any link)
+        if self.journal_path is not None:
+            store_dir = Path(os.path.abspath(self.base_path))
+            journal_dir = Path(os.path.abspath(self.journal_path))
+            if journal_dir.is_relative_to(store_dir) or store_dir.is_relative_to(journal_dir):
+                raise PypemanConfigError(
+                    f"journal_path {self.journal_path} and the store path {self.base_path}"
+                    + " must not be one inside the other"
+                )
 
     def _new_store(self, store_id: str) -> MessageStore:
         # there **must not** be any of these char in `store_id`
@@ -1087,6 +1858,12 @@ class FileMessageStoreFactory(MessageStoreFactory):
             rmrf(store.base_path)
         else:
             logger.warning("deleting file message store that was not started: %r", self.base_path)
+
+    async def list_stores_on_disk(self) -> list[str]:
+        path = Path(self.base_path)
+        if not path.is_dir():
+            return []
+        return sorted(child.name for child in path.iterdir() if child.is_dir())
 
     async def _delete_everything(self):
         await super()._delete_everything()
@@ -1155,13 +1932,8 @@ class FileMessageStore(MessageStore):
             self._latest = datetime.min
 
         else:
-            res = FileMessageStore._PARSE_ID.match(every[0])
-            ymd_hmsf = res.group("year", "month", "day", "hour", "minute", "second", "microsecond")
-            self._earliest = datetime(*(int(t or 0) for t in ymd_hmsf))
-
-            res = FileMessageStore._PARSE_ID.match(every[-1])
-            ymd_hmsf = res.group("year", "month", "day", "hour", "minute", "second", "microsecond")
-            self._latest = datetime(*(int(t or 0) for t in ymd_hmsf))
+            self._earliest = await self._id_timestamp(every[0])
+            self._latest = await self._id_timestamp(every[-1])
 
     def _dt2dir(self, dt: datetime | date) -> Path:
         """Build the dir path where messages for day `dt` are/would be.
@@ -1219,6 +1991,43 @@ class FileMessageStore(MessageStore):
         msg_path.unlink(missing_ok=True)
         msg_path.with_suffix(".meta").unlink(missing_ok=True)
 
+    async def _clean_day(self, day: date):
+        day_dir = self._dt2dir(day)
+        # (what is left in there is no message: a meta that lost its message file...)
+        shutil.rmtree(day_dir)
+        # then the month, then the year, as long as they are left empty
+        for parent in day_dir.parents[:2]:
+            if next(parent.iterdir(), None) is not None:
+                break
+            parent.rmdir()
+
+    async def _clean_before(self, before: date):
+        first_kept = (before.year, before.month, before.day)
+
+        # the days that hold no message (a meta that lost its message file is none):
+        # `_span_days` does not go back to them, they are older than the first message
+        for day_dir in self.base_path.glob("[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9]"):
+            year, month, day = (int(part) for part in day_dir.parts[-3:])
+            if not day_dir.is_dir() or first_kept <= (year, month, day):
+                continue
+            if any(FileMessageStore._PARSE_ID.match(file.name) for file in day_dir.iterdir()):
+                continue
+            shutil.rmtree(day_dir)
+
+        # then the months and the years that are empty, whatever emptied them. One that
+        # begins on a day that is kept is left alone: a message may be about to be stored in it.
+        for month_dir in self.base_path.glob("[0-9][0-9][0-9][0-9]/[0-9][0-9]"):
+            year, month = (int(part) for part in month_dir.parts[-2:])
+            if not month_dir.is_dir() or first_kept <= (year, month, 1):
+                continue
+            if next(month_dir.iterdir(), None) is None:
+                month_dir.rmdir()
+        for year_dir in self.base_path.glob("[0-9][0-9][0-9][0-9]"):
+            if not year_dir.is_dir() or first_kept <= (int(year_dir.name), 1, 1):
+                continue
+            if next(year_dir.iterdir(), None) is None:
+                year_dir.rmdir()
+
     async def _total(self) -> int:
         if not self.base_path.exists():
             return 0
@@ -1248,36 +2057,71 @@ class FileMessageStore(MessageStore):
             json.dump(meta, f)
 
     async def _span_select(self, start_dt: datetime | None, end_dt: datetime | None) -> list[str]:
+        ids: list[str] = []
+        for day in await self._span_days(start_dt, end_dt):
+            # (the whole time frame will do: only the dir of the day is listed)
+            ids.extend(await self._day_select(day, start_dt, end_dt))
+        return ids
+
+    async def _day_select(self, day: date, start_dt: datetime | None, end_dt: datetime | None) -> list[str]:
+        # no degenerate case here: a day that has a dir is listed, be it out of what
+        # `_earliest` and `_latest` tell (they do not know of what another process stores)
+
+        # (same stand-ins for a missing bound as in `_span_days`)
+        start_dt = start_dt or self._earliest
+        end_dt = end_dt or self._latest + timedelta(hours=1)  # as to include the last day
+
+        try:
+            names = sorted(file.name for file in self._dt2dir(day).iterdir())
+        # the dir is gone since `_span_days` saw it: a purge runs beside
+        except FileNotFoundError:
+            return []
+
+        ids: list[str] = []
+        for name in names:
+            # check it's a well-formed id
+            res = FileMessageStore._PARSE_ID.match(name)
+            if not res:
+                continue
+            # check its dt is within span
+            ymd_hmsf = res.group("year", "month", "day", "hour", "minute", "second", "microsecond")
+            if start_dt <= datetime(*(int(t or 0) for t in ymd_hmsf)) < end_dt:
+                ids.append(name)
+
+        return ids
+
+    async def _span_days(self, start_dt: datetime | None, end_dt: datetime | None) -> list[date]:
         # test degenerate cases first
         if start_dt and self._latest < start_dt:
             return []
         if end_dt and end_dt <= self._earliest:
             return []
 
+        # (same stand-ins for a missing bound as in `_day_select`)
         start_dt = start_dt or self._earliest
         end_dt = end_dt or self._latest + timedelta(hours=1)  # as to include the last day
 
         start_date = start_dt.date()
-        end_date = end_dt.date()
+        # `end_dt` is excluded: when it is a midnight, the day it begins is not of the span
+        end_date = (end_dt - timedelta.resolution).date()
         one_day = timedelta(days=1)
 
-        ids: list[str] = []
+        # the days that have a dir; what a dir holds is not looked at
+        days: list[date] = []
         current_date = start_date
         while current_date <= end_date:
-            dir = self._dt2dir(current_date)
-            if dir.is_dir():
-                for file in sorted(dir.iterdir(), key=lambda file: file.name):
-                    # check it's a well-formed id
-                    res = FileMessageStore._PARSE_ID.match(file.name)
-                    if not res:
-                        continue
-                    # check its dt is within span
-                    ymd_hmsf = res.group("year", "month", "day", "hour", "minute", "second", "microsecond")
-                    if start_dt <= datetime(*(int(t or 0) for t in ymd_hmsf)) < end_dt:
-                        ids.append(file.name)
+            if self._dt2dir(current_date).is_dir():
+                days.append(current_date)
             current_date += one_day
 
-        return ids
+        return days
+
+    async def _id_timestamp(self, id: str) -> datetime:
+        res = FileMessageStore._PARSE_ID.match(id)
+        if not res:
+            raise LookupError(f"unknown id format {id!r}")
+        ymd_hmsf = res.group("year", "month", "day", "hour", "minute", "second", "microsecond")
+        return datetime(*(int(t or 0) for t in ymd_hmsf))
 
 
 # TODO: this is specific to the FileMessageStore, remove the top-level alias
@@ -1294,8 +2138,15 @@ class DatabaseMessageStoreFactory(MessageStoreFactory):
     change. See :meth:`_start` for detail anyway.
     """
 
-    def __init__(self, path: str | Path):
-        super().__init__()
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        journal_path: str | PurePath | None = None,
+        purge: dict[str, Any] | None = None,
+        purge_by_store: dict[str, dict[str, Any]] | None = None,
+    ):
+        super().__init__(journal_path=journal_path, purge=purge, purge_by_store=purge_by_store)
         # sanity check (Path inherit from PurePath)
         if not isinstance(path, (str, PurePath)):
             raise PypemanConfigError("database message store requires a path")  # pragma: no cover
@@ -1390,6 +2241,21 @@ class DatabaseMessageStoreFactory(MessageStoreFactory):
             if not hasattr(self, "_conn"):
                 await conn.close()
 
+    async def list_stores_on_disk(self) -> list[str]:
+        # (connecting would create the database)
+        if not hasattr(self, "_conn") and not self._path.exists():
+            return []
+        # same as in `_delete_store`: a temporary connection when no store is active
+        conn = getattr(self, "_conn", None) or await aiosqlite.connect(self._path)
+        try:
+            tables = await conn.execute_fetchall("SELECT name FROM sqlite_master WHERE type = 'table'")
+        finally:
+            if not hasattr(self, "_conn"):
+                await conn.close()
+        return sorted(
+            name.removesuffix(".stored_entries") for name, in tables if name.endswith(".stored_entries")
+        )
+
     async def _delete_everything(self):
         await super()._delete_everything()
         if self._path.exists():
@@ -1467,8 +2333,11 @@ class DatabaseMessageStore(MessageStore):
 
     async def _delete(self, id: str):
         # no error when `id` didn't exist..
-        await self._db.execute(f'DELETE FROM "{self._store_id}.entries_ctx" WHERE ? = ctx_of', (id,))
-        await self._db.execute(f'DELETE FROM "{self._store_id}.stored_entries" WHERE ? = id', (id,))
+        async with self._db.write_lock():
+            await self._db.execute(f'DELETE FROM "{self._store_id}.entries_ctx" WHERE ? = ctx_of', (id,))
+            await self._db.execute(f'DELETE FROM "{self._store_id}.stored_entries" WHERE ? = id', (id,))
+            # (without it, a deletion that no later write commits is lost when the connection closes)
+            await self._db.commit()
 
     async def _total(self) -> int:
         res = await self._db.execute_fetchall(f'SELECT count(*) FROM "{self._store_id}.stored_entries"', ())
@@ -1526,6 +2395,7 @@ class DatabaseMessageStore(MessageStore):
             await self._db.commit()
 
     async def _span_select(self, start_dt: datetime | None, end_dt: datetime | None) -> list[str]:
+        # (same time frame as in `_span_days`)
         ids = await self._db.execute_fetchall(
             f"""
  SELECT id FROM "{self._store_id}.stored_entries"
@@ -1539,6 +2409,29 @@ class DatabaseMessageStore(MessageStore):
             ),
         )
         return [id for id, in ids]
+
+    async def _span_days(self, start_dt: datetime | None, end_dt: datetime | None) -> list[date]:
+        # (same time frame as in `_span_select`)
+        timestamps = await self._db.execute_fetchall(
+            f"""
+ SELECT timestamp FROM "{self._store_id}.stored_entries"
+ WHERE ? <= timestamp AND timestamp < ?
+ """,
+            (
+                0 if start_dt is None else start_dt.timestamp(),
+                10**10 if end_dt is None else end_dt.timestamp(),
+            ),
+        )
+        return sorted({datetime.fromtimestamp(timestamp).date() for timestamp, in timestamps})
+
+    async def _id_timestamp(self, id: str) -> datetime:
+        res = await self._db.execute_fetchall(
+            f'SELECT timestamp FROM "{self._store_id}.stored_entries" WHERE ? = id',
+            (id,),
+        )
+        if not res:
+            raise LookupError(f"no message stored under {id!r}")
+        return datetime.fromtimestamp(res[0][0])
 
     # overrides base method with a more efficient approach (way fewer queries)
     async def get_many(self, ids: list[str]):

@@ -1,4 +1,53 @@
 # [Changelog](https://github.com/mhcomm/pypeman/releases)
+## [0.6.8](https://github.com/mhcomm/pypeman/compare/0.6.7...0.6.8)
+* `MessageStore.search` with a filter (`text`, `rtext` or `meta`) no longer re-reads the
+  first entry of the span when a single entry is still needed: a `count=1` search found
+  nothing unless the earliest entry matched, and a page could come back one entry short
+  or with its first entry twice.
+* `MessageStore.search` walks its time span one day at a time and stops as soon as
+  `count` entries matched; with `start_id` it begins at the day of that id. A page costs
+  the days it takes its entries from instead of the whole span (the file store lists and
+  reads no other day folder), so paging through a long history stays cheap. Results are
+  unchanged. A `MessageStore` subclass written outside pypeman must now implement
+  `_span_days(start_dt, end_dt)` and `_id_timestamp(id)` (see their docstrings).
+* Message stores can be purged. The store factories take a purge policy (keyword
+  arguments `purge`, the default policy, `purge_by_store`, the policy of specific stores,
+  and `journal_path`): `keep_messages` tells how long a message stays in its store, and
+  `MessageStore.purge()` deletes the whole days that are older, whatever the state of the
+  messages. A store whose policy has `journal_keys` or `journal_presence_keys` is
+  journaled: before the messages of a day are deleted, one line per message (id,
+  timestamp, state, and the named store meta, a presence key only telling whether there
+  was a value) is written to `<journal_path>/<store_id>/<yyyy>/<mm>/<dd>.jsonl.gz`,
+  a public format. The journal is expired by whole months, after `keep_journal`. A policy
+  that cannot be followed (a negative duration is one) raises `PypemanConfigError` when
+  the factory is built. See `docs/purge.rst`.
+* New command `pypeman purge [--dry-run] [--force] [STORE_ID ...]` (`PurgePlugin`, on by default),
+  meant for a cron, beside the running pypeman: it purges the stores named, or every
+  store found on disk (the ones whose channel is gone too), prints one line per store,
+  and exits with 1 when anything went wrong, or when the project has no message store
+  at all (the settings of another project). It starts no channel nor endpoint, and
+  leaves the retry stores alone. A store whose journal folder exists while its policy
+  names no journal key (any more) is not purged, which is an error; a journal that has
+  neither a store nor a policy is kept, with a warning. `--force` deletes these journals
+  (the store is then purged) and, as a whole, the stores that no channel uses; it is
+  meant to be run by hand, after `--dry-run --force`, which tells where each of them
+  is. When several factories find the same store (they were given the same folder), the
+  store of a channel is purged by the factory of that channel only, and a store that no
+  channel uses is not purged, which is an error.
+* For the purge, a `MessageStoreFactory` subclass written outside pypeman must now
+  implement `list_stores_on_disk()`; a `MessageStore` subclass may implement
+  `_clean_day(day)`, `_clean_before(before)` and `_day_select(day, start_dt, end_dt)`.
+  `DatabaseMessageStore._delete` now commits: a deletion that no later write committed
+  was lost when the connection closed.
+* `MessageStore.search(journal=True)` also gives the purged messages that the journal of
+  the store has a line for: entries under the id they had, with their timestamp, their
+  state and the meta the journal kept, and no payload (`text` and `rtext` never match
+  them). The admin API takes it as `journal=1` (`GET /channels/<name>/messages?journal=1`,
+  `list journal=1` in the shell), with an answer of the same shape. Without it nothing
+  changes, and the journal is not read. A purged message still cannot be replayed, viewed
+  nor previewed. The file store tells that it was purged: the error is the new
+  `pypeman.exceptions.MessagePurged` (a `LookupError`), and the admin API answers 410
+  where an unknown id gets 404; for the other stores it is not found, as before.
 ## [0.6.7](https://github.com/mhcomm/pypeman/compare/0.6.6...0.6.7)
 * Add python 3.11, 3.12, 3.13 and 3.14 compatibility
 * remove python 3.8 and 3.9 from supported versions

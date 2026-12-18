@@ -112,6 +112,12 @@ Message meta extender
 .. automodule:: pypeman.plugins.msgmetaextender
     :members:
 
+Purge
+.....
+
+.. automodule:: pypeman.plugins.purge
+    :members:
+
 Remote admin
 ............
 

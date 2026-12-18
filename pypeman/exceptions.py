@@ -34,6 +34,11 @@ class PausedChanException(Exception):
     """
 
 
+class MessagePurged(LookupError):
+    """ The id names no stored message anymore: the message was purged, its journal line is left.
+    """
+
+
 class PypemanError(Exception):
     """ custom error """
 

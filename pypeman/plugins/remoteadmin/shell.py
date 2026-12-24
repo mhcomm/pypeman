@@ -280,7 +280,8 @@ class RemoteAdminShell(Cmd):
 
         for msg_id in msg_ids:
             try:  # catch individual failures
-                msg_dict = await methods.replay_msg(self._ws, channelname=channelname, message_id=msg_id)
+                msg_dict = await methods.replay_msg(
+                    self._ws, channelname=channelname, message_id=msg_id, encode_payload="true")
             except BaseException as e:
                 self.stdout.write(f"On message {msg_id} - {type(e)}: {str(e) or '(no detail)'}\n")
                 failures += 1
@@ -302,7 +303,8 @@ class RemoteAdminShell(Cmd):
         # do would be https://www.jsonrpc.org/specification#batch but
         # it is unnecessary for now
         for msg_id in str(ids).split():
-            msg_dict = await methods.view_msg(self._ws, channelname=channelname, message_id=msg_id)
+            msg_dict = await methods.view_msg(
+                self._ws, channelname=channelname, message_id=msg_id, encode_payload="true")
             self.stdout.write(f"(Store id {msg_id})\n")
             self.stdout.write(Message.from_dict(msg_dict).to_print())
             self.stdout.write("\n")
@@ -316,7 +318,8 @@ class RemoteAdminShell(Cmd):
         Same as `view`, with the payload truncated to 1000 characters.
         """
         for msg_id in str(ids).split():
-            msg_dict = await methods.preview_msg(self._ws, channelname=channelname, message_id=msg_id)
+            msg_dict = await methods.preview_msg(
+                self._ws, channelname=channelname, message_id=msg_id, encode_payload="true")
             self.stdout.write(f"(Store id {msg_id})\n")
             self.stdout.write(Message.from_dict(msg_dict).to_print())
             self.stdout.write("\n")

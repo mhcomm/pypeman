@@ -48,6 +48,10 @@
   nor previewed. The file store tells that it was purged: the error is the new
   `pypeman.exceptions.MessagePurged` (a `LookupError`), and the admin API answers 410
   where an unknown id gets 404; for the other stores it is not found, as before.
+* The admin API answers the payload of a message as a readable str again (`replay`, `view`
+  and `preview`, over the web API and the ws RPC), as 0.6.6 did: since 0.6.7 it was always
+  pickled and base64 encoded, which only `Message.from_dict` reads. The encoded form is now
+  asked for with `encode_payload=1` (or `true`), which the shell does to print the message.
 ## [0.6.7](https://github.com/mhcomm/pypeman/compare/0.6.6...0.6.7)
 * Add python 3.11, 3.12, 3.13 and 3.14 compatibility
 * remove python 3.8 and 3.9 from supported versions

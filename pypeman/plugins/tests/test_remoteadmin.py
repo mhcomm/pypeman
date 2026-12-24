@@ -1,6 +1,6 @@
 """Tests for the remoteadmin plugin (ws RPC validation + plugin config,
-and the listing of a purged store through the web API, the ws RPC and
-the shell).
+the listing of a purged store and the forms of a message payload
+through the web API, the ws RPC and the shell).
 """
 
 import asyncio
@@ -16,6 +16,7 @@ from aiohttp import ClientSession
 from pypeman import msgstore
 from pypeman.channels import BaseChannel
 from pypeman.conf import settings
+from pypeman.message import Message
 from pypeman.nodes import Sleep
 from pypeman.plugins.base import webapp_bundle
 from pypeman.plugins.remoteadmin import methods
@@ -40,6 +41,10 @@ from pypeman.tests.pytest_helpers import clear_graph  # noqa: F401 (fixture)
         (methods.list_msgs, {"channelname": "chan"}, True),
         (methods.list_msgs, {"channelname": "chan", "count": "10", "order_by": "-timestamp"}, True),
         (methods.list_msgs, {"count": "10"}, False),
+        # required kw-only parameters + one with a default
+        (methods.view_msg, {"channelname": "chan", "message_id": "1"}, True),
+        (methods.view_msg, {"channelname": "chan", "message_id": "1", "encode_payload": "1"}, True),
+        (methods.view_msg, {"channelname": "chan", "encode_payload": "1"}, False),
         # params must be a JSON object (dict)
         (methods.start_channel, ["chan"], False),
     ],
@@ -312,6 +317,72 @@ def test_shell_list_journal(webapp_env, tmp_path):
             assert shell.complete_list(f"start_id={ids[0]}") == [f"start_id={ids[0]}"]
 
             assert shell.complete_list("jou") == ["journal="]
+
+        await plugin.task_stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.usefixtures("clear_graph")
+def test_msg_payload_forms(webapp_env):
+    """Replayed, viewed or previewed, a message comes with a str of its
+    payload; with the encoded payload when asked to, which the shell
+    does to print the message it builds back; and a value that says
+    neither yes nor no is refused, before anything is replayed.
+    """
+    payload = "MSH|^~\\&|SENDER|FACILITY"
+
+    async def scenario():
+        plugin = RemoteAdminPlugin()
+        await plugin.task_start()
+        chan = BaseChannel(
+            name="admin_chan", message_store_factory=msgstore.MemoryMessageStoreFactory())
+        chan.add(Sleep(name="admin_sleep", duration=0))
+        await chan.start()
+        msg = generate_msg(message_content=payload)
+        await chan.handle(msg)
+        url = f"{_server_url()}/channels/admin_chan/messages/{msg.store_id}"
+        loop = asyncio.get_running_loop()
+
+        async with ClientSession() as cs:
+            for action in ("view", "preview", "replay"):
+                # unasked, or asked not to: a str of the payload
+                for query in ("", "?encode_payload=0", "?encode_payload=false"):
+                    async with cs.get(f"{url}/{action}{query}") as resp:
+                        assert resp.status == 200
+                        assert (await resp.json())["payload"] == payload
+                # asked: the payload a message is built back from
+                for query in ("?encode_payload=1", "?encode_payload=true"):
+                    async with cs.get(f"{url}/{action}{query}") as resp:
+                        assert resp.status == 200
+                        assert Message.from_dict(await resp.json()).payload == payload
+
+            # anything else is refused, and replays nothing
+            processed = chan.processed_msgs
+            for action in ("view", "preview", "replay"):
+                for query in ("?encode_payload=maybe", "?encode_payload=", "?encode_payload=True"):
+                    async with cs.get(f"{url}/{action}{query}") as resp:
+                        assert resp.status == 500
+            assert chan.processed_msgs == processed
+
+            async with cs.ws_connect(_server_url() + "/") as ws:
+                await ws.send_json({
+                    "method": "view_msg",
+                    "params": {
+                        "channelname": "admin_chan", "message_id": msg.store_id, "encode_payload": "maybe",
+                    },
+                })
+                answer = await ws.receive_json()
+                assert answer["error"]["data"]["error"] == "`encode_payload` cannot be 'maybe'"
+
+                out = StringIO()
+                shell = RemoteAdminShell(ws, stdout=out)
+                # (as the plugin runs the shell: off the loop, which serves its calls)
+                await loop.run_in_executor(None, shell.onecmd, "select admin_chan")
+                for command in ("view", "preview", "replay"):
+                    printed = len(out.getvalue())
+                    await loop.run_in_executor(None, shell.onecmd, f"{command} {msg.store_id}")
+                    assert f"Payload: {payload!r}\n" in out.getvalue()[printed:]
 
         await plugin.task_stop()
 

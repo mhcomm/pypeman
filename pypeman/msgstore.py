@@ -378,6 +378,7 @@ class MessageStore(ABC):
         # TODO: ideally this `Any` would be replaced with `list[str]` with explicit checks at access points
         message: Message
         state: Message.State_  # TODO: remove in favor of _['meta']['state']
+        purged: bool  # whether only the journal line of the message is left (see `journal` of :meth:`search`)
 
     class PurgeReport_(TypedDict):
         """What :meth:`purge` did (with `dry_run`: what it would do)."""
@@ -654,6 +655,7 @@ class MessageStore(ABC):
             "meta": meta,
             "message": message,
             "state": meta["state"],  # TODO: phase out/remove
+            "purged": False,
         }
 
     async def _raise_if_purged(self, id: str):
@@ -965,10 +967,11 @@ class MessageStore(ABC):
             deleted are searched too, as far as the journal of the
             store has a line for them (see :class:`StoreJournal`).
             Such a message is given under the id it had, with its
-            state and what the journal kept of its meta. Its
-            `message` is a stand-in: an empty message that has the
-            timestamp of the purged one and nothing else of it (no
-            payload, another uuid). It is counted, ordered, grouped
+            state and what the journal kept of its meta, and is the
+            only kind of entry that is `purged`. Its `message` is a
+            stand-in: an empty message that has the timestamp of the
+            purged one and nothing else of it (no payload, another
+            uuid). It is counted, ordered, grouped
             and filtered on its meta as a stored one, `start_id` may
             name it, and neither `text` nor `rtext` match it.
             A message that is (still, or again) stored is given as
@@ -1187,6 +1190,7 @@ class MessageStore(ABC):
             "meta": {"state": line["state"], **line["meta"]},
             "message": message,
             "state": line["state"],
+            "purged": True,
         }
 
     async def purge(
@@ -2464,6 +2468,7 @@ class DatabaseMessageStore(MessageStore):
                 "meta": store_meta,
                 "message": msg,
                 "state": store_meta["state"],  # TODO: phase out/remove
+                "purged": False,
             }
 
         many_ctx_bits = await self._db.execute_fetchall(

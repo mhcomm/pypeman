@@ -260,7 +260,8 @@ grouped and filtered on its meta the same way, and a page may start from it
 A message that is in the store and in the journal is listed once, as stored.
 
 What tells a purged message from a stored one is ``purged``: every entry of a
-search has it, true for a purged message and false for a stored one.
+search and every message of the admin API listing has it, true for a purged
+message and false for a stored one.
 
 Without ``journal``, nothing is read from the journal and the listing is the one
 of the store. Reading is done day by day: a page only costs the journal files of

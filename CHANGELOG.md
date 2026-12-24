@@ -52,7 +52,8 @@
   and `preview`, over the web API and the ws RPC), as 0.6.6 did: since 0.6.7 it was always
   pickled and base64 encoded, which only `Message.from_dict` reads. The encoded form is now
   asked for with `encode_payload=1` (or `true`), which the shell does to print the message.
-* Every entry of a message store (`MessageStore.get`, `get_many` and `search`) has a new
+* Every entry of a message store (`MessageStore.get`, `get_many` and `search`) and every
+  message of the admin API listing (`GET /channels/<name>/messages`, `list_msgs`) has a new
   `purged` key: true for a purged message, which only `journal` gives, false for a stored
   one. A `MessageStore` subclass written outside pypeman that overrides `get` or `get_many`
   must give it too.

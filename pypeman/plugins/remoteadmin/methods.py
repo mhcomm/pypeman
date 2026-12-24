@@ -174,6 +174,7 @@ class MessageStore_StoredEntry_(TypedDict):
     meta: dict[str, list[str]]  # store-related meta, different from message.meta
     message: Message
     state: Message.State_  # TODO: remove in favor of _['meta']['state']
+    purged: bool
 
 
 class ListMsgsItem_(TypedDict):
@@ -182,6 +183,7 @@ class ListMsgsItem_(TypedDict):
     timestamp: str  # "%Y-%m-%dT%H:%M:%S.%fZ" -- could/should be changed to an actual timestamp
     # TODO(MR-local): use `Message.State_` once #322
     state: Literal["pending", "processing", "error", "rejected", "processed", "UNKNOWN"]
+    purged: bool  # only its journal line is left: it can be neither replayed, viewed nor previewed
 
 
 class ListMsgs_(TypedDict):
@@ -197,6 +199,7 @@ def _entries_to_listmsg_res(entries: list[MessageStore_StoredEntry_]) -> list[Li
             "meta": entry["meta"],
             "timestamp": entry["message"].timestamp_str(),  # tag: not an actual timestamp...
             "state": entry["state"],
+            "purged": entry["purged"],
         }
         for entry in entries
     ]
@@ -215,8 +218,9 @@ async def list_msgs(*, channelname: str, **search_kwargs: str) -> ListMsgs_:
 
     `journal` ("1" or "true"; "0" or "false" to say no) also lists the
     purged messages that the journal of the store has a line for: what
-    is left of them is their id, timestamp, state and a few meta. The
-    `total` remains the number of messages in the store.
+    is left of them is their id, timestamp, state and a few meta, and
+    they are the listed messages that are `purged`. The `total` remains
+    the number of messages in the store.
     """
     # validate and convert arguments as needed,
     # at the same time collect the meta-based args

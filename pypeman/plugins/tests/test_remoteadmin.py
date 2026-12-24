@@ -155,8 +155,9 @@ async def _mk_purged_channel(tmp_path: Path):
 @pytest.mark.usefixtures("clear_graph")
 def test_list_msgs_journal(webapp_env, tmp_path):
     """`journal` makes the listing go on into the journal of the store,
-    with items of the same shape; unasked, the listing is the one of the
-    store, and a value that says neither yes nor no is refused.
+    with items of the same shape, that tell they are purged; unasked,
+    the listing is the one of the store, and a value that says neither
+    yes nor no is refused.
     """
     async def scenario():
         plugin = RemoteAdminPlugin()
@@ -169,12 +170,14 @@ def test_list_msgs_journal(webapp_env, tmp_path):
                 "meta": {"state": "processed", "finess": ["0123"]},
                 "timestamp": "2001-02-26T08:00:00.000000Z",
                 "state": "processed",
+                "purged": True,
             },
             {
                 "id": ids[1],
                 "meta": {"state": "processed", "finess": ["0456"]},
                 "timestamp": "2001-02-27T08:00:00.000000Z",
                 "state": "processed",
+                "purged": True,
             },
         ]
 
@@ -184,6 +187,7 @@ def test_list_msgs_journal(webapp_env, tmp_path):
                 assert resp.status == 200
                 stored_doc = await resp.json()
             assert [item["id"] for item in stored_doc["messages"]] == ids[2:]
+            assert [item["purged"] for item in stored_doc["messages"]] == [False]
             assert stored_doc["total"] == 1
             for query in ("?journal=0", "?journal=false"):
                 async with cs.get(url + query) as resp:
@@ -215,6 +219,7 @@ def test_list_msgs_journal(webapp_env, tmp_path):
                 assert resp.status == 200
                 doc = await resp.json()
             assert [item["id"] for item in doc["messages"]["processed"]] == ids
+            assert [item["purged"] for item in doc["messages"]["processed"]] == [True, True, False]
             # (a purged message is not one to page from when the journal is not asked for)
             async with cs.get(url + f"?start_id={ids[0]}") as resp:
                 assert resp.status == 500

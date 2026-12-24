@@ -44,10 +44,19 @@
   state and the meta the journal kept, and no payload (`text` and `rtext` never match
   them). The admin API takes it as `journal=1` (`GET /channels/<name>/messages?journal=1`,
   `list journal=1` in the shell), with an answer of the same shape. Without it nothing
-  changes, and the journal is not read. A purged message still cannot be replayed, viewed
+  more is given, and the journal is not read. A purged message still cannot be replayed, viewed
   nor previewed. The file store tells that it was purged: the error is the new
   `pypeman.exceptions.MessagePurged` (a `LookupError`), and the admin API answers 410
   where an unknown id gets 404; for the other stores it is not found, as before.
+* The admin API answers the payload of a message as a readable str again (`replay`, `view`
+  and `preview`, over the web API and the ws RPC), as 0.6.6 did: since 0.6.7 it was always
+  pickled and base64 encoded, which only `Message.from_dict` reads. The encoded form is now
+  asked for with `encode_payload=1` (or `true`), which the shell does to print the message.
+* Every entry of a message store (`MessageStore.get`, `get_many` and `search`) and every
+  message of the admin API listing (`GET /channels/<name>/messages`, `list_msgs`) has a new
+  `purged` key: true for a purged message, which only `journal` gives, false for a stored
+  one. A `MessageStore` subclass written outside pypeman that overrides `get` or `get_many`
+  must give it too.
 ## [0.6.7](https://github.com/mhcomm/pypeman/compare/0.6.6...0.6.7)
 * Add python 3.11, 3.12, 3.13 and 3.14 compatibility
 * remove python 3.8 and 3.9 from supported versions

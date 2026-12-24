@@ -2088,7 +2088,8 @@ async def _journaled_store(factory: MessageStoreFactory, journal_path: Path) -> 
 async def test_search_journal(factory: MessageStoreFactory, tmp_path: Path):
     """With `journal`, a search also gives the purged messages the
     journal has a line of: under the id each one had, with its timestamp,
-    its state, what the journal kept of its meta, and no payload.
+    its state, what the journal kept of its meta, and no payload. They
+    are the entries that are `purged`.
     """
     store = await _journaled_store(factory, tmp_path)
     # 26, 27 and 28 of February, 1 of March
@@ -2130,7 +2131,8 @@ async def test_search_journal(factory: MessageStoreFactory, tmp_path: Path):
         (Message.PENDING, {"state": Message.PENDING}),
         (Message.PENDING, {"state": Message.PENDING}),
     ]
-    assert list(found[0]) == ["id", "meta", "message", "state"]
+    assert [entry["purged"] for entry in found] == [True] * 5 + [False] * 3
+    assert list(found[0]) == list(found[5]) == ["id", "meta", "message", "state", "purged"]
 
     # a store left empty still has its journal
     await store.purge(now=_PURGE_NOW + timedelta(days=30))
@@ -2289,6 +2291,7 @@ async def test_search_journal_day_still_in_store(
     assert [entry["id"] for entry in found] == ids
     payloads = [entry["message"].payload for entry in found]
     assert payloads == [None, "b", "c", None, None, "L", None, "M", None, "i"]
+    assert [entry["purged"] for entry in found] == [payload is None for payload in payloads]
     assert [ids.index(entry["id"]) for entry in found if entry["state"] != Message.PENDING] == [2]
     assert found[2]["state"] == Message.ERROR
     assert await _search_ids(store, journal=True, order_by="-timestamp") == ids[::-1]

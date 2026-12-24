@@ -174,6 +174,7 @@ class MessageStore_StoredEntry_(TypedDict):
     meta: dict[str, list[str]]  # store-related meta, different from message.meta
     message: Message
     state: Message.State_  # TODO: remove in favor of _['meta']['state']
+    purged: bool
 
 
 class ListMsgsItem_(TypedDict):
@@ -182,6 +183,7 @@ class ListMsgsItem_(TypedDict):
     timestamp: str  # "%Y-%m-%dT%H:%M:%S.%fZ" -- could/should be changed to an actual timestamp
     # TODO(MR-local): use `Message.State_` once #322
     state: Literal["pending", "processing", "error", "rejected", "processed", "UNKNOWN"]
+    purged: bool  # only its journal line is left: it can be neither replayed, viewed nor previewed
 
 
 class ListMsgs_(TypedDict):
@@ -197,6 +199,7 @@ def _entries_to_listmsg_res(entries: list[MessageStore_StoredEntry_]) -> list[Li
             "meta": entry["meta"],
             "timestamp": entry["message"].timestamp_str(),  # tag: not an actual timestamp...
             "state": entry["state"],
+            "purged": entry["purged"],
         }
         for entry in entries
     ]
@@ -215,8 +218,9 @@ async def list_msgs(*, channelname: str, **search_kwargs: str) -> ListMsgs_:
 
     `journal` ("1" or "true"; "0" or "false" to say no) also lists the
     purged messages that the journal of the store has a line for: what
-    is left of them is their id, timestamp, state and a few meta. The
-    `total` remains the number of messages in the store.
+    is left of them is their id, timestamp, state and a few meta, and
+    they are the listed messages that are `purged`. The `total` remains
+    the number of messages in the store.
     """
     # validate and convert arguments as needed,
     # at the same time collect the meta-based args
@@ -265,46 +269,65 @@ async def list_msgs(*, channelname: str, **search_kwargs: str) -> ListMsgs_:
 Message_AsDict_ = Any
 
 
+def is_payload_encoding_asked(encode_payload: str) -> bool:
+    """Tell what the `encode_payload` argument of a remote procedure asks for.
+
+    Like every argument of a remote procedure it comes as a plain str:
+    "1" or "true" ask for the payload pickled and base64 encoded, the
+    form :meth:`Message.from_dict` reads back; "0" or "false", the
+    default, ask for a readable str of the payload.
+    """
+    if encode_payload not in {"1", "true", "0", "false"}:
+        raise ValueError(f"`encode_payload` cannot be {encode_payload!r}")
+    return encode_payload in {"1", "true"}
+
+
 @_remote_proc
-async def replay_msg(*, channelname: str, message_id: str) -> Message_AsDict_:
+async def replay_msg(*, channelname: str, message_id: str, encode_payload: str = "false") -> Message_AsDict_:
     """Replay a message through the given channel.
 
     The message must of course exist in the channel's store.
 
+    :param encode_payload: see :func:`is_payload_encoding_asked`
     :return: see :meth:`Message.to_dict`
     """
+    is_encoding_asked = is_payload_encoding_asked(encode_payload)
     chan = _get_channel(channelname)
 
     msg_res = await chan.replay(message_id)
-    return msg_res.to_dict()
+    return msg_res.to_dict(encode_payload=is_encoding_asked)
 
 
 @_remote_proc
-async def view_msg(*, channelname: str, message_id: str) -> Message_AsDict_:
+async def view_msg(*, channelname: str, message_id: str, encode_payload: str = "false") -> Message_AsDict_:
     """Retrieve a message from the given channel.
 
     The message must of course exist in the channel's store.
 
+    :param encode_payload: see :func:`is_payload_encoding_asked`
     :return: see :meth:`Message.to_dict`
     """
+    is_encoding_asked = is_payload_encoding_asked(encode_payload)
     chan = _get_channel(channelname)
 
     msg_res = (await chan.message_store.get(message_id))["message"]
-    return msg_res.to_dict()
+    return msg_res.to_dict(encode_payload=is_encoding_asked)
 
 
 @_remote_proc
-async def preview_msg(*, channelname: str, message_id: str) -> Message_AsDict_:
+async def preview_msg(*, channelname: str, message_id: str, encode_payload: str = "false") -> Message_AsDict_:
     """Retrieve a message with its payload truncated to 1000 characters.
 
     The message must of course exist in the channel's store.
 
+    :param encode_payload: see :func:`is_payload_encoding_asked`
     :return: see :meth:`Message.to_dict`
     """
+    is_encoding_asked = is_payload_encoding_asked(encode_payload)
     chan = _get_channel(channelname)
 
     msg_res = await chan.message_store.get_preview_str(message_id)
-    return msg_res.to_dict()
+    return msg_res.to_dict(encode_payload=is_encoding_asked)
 
 
 @_remote_proc
